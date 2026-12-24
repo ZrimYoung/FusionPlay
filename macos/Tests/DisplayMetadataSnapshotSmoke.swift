@@ -26,6 +26,12 @@ import Foundation
         state.lyricsText = "[ti:Night Walk]\n[00:10]Someone may touch her tonight"
         precondition(cache.resolve(state).title == "Night Walk")
         precondition(DisplayMetadata(state, correctLyricTitles: false).title == "touch her")
+        state.title = ""; state.displayArtist = "Artist"
+        state.lyricsText = "[ti:Recovered Song]\n[00:00]Opening"
+        precondition(cache.resolve(state).title == "Recovered Song")
+        precondition(DisplayMetadata(state, correctLyricTitles: false).title.isEmpty)
+        state.trackId = "next-song"; state.lyricsText = ""
+        precondition(cache.resolve(state).title.isEmpty, "The new track must not use the last title")
         print("PASS: actual generated Snapshot defaults, raw transport preservation, correction opt-out, projected empty/nil distinction and cache refresh")
     }
 }

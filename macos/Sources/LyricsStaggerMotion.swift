@@ -142,6 +142,25 @@ struct LyricsRowFollowRank {
     }
 }
 
+/// Keep glyphs in their native text layer. SwiftUI interpolates only this
+/// translation while the wave samples the same vertical curve as scrollTo.
+private struct LyricsFollowTranslation: GeometryEffect {
+    let wave: LyricsFollowWave?
+    let position: Double
+    var progress: Double
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        guard let wave else { return ProjectionTransform(CGAffineTransform.identity) }
+        let date = wave.start.addingTimeInterval(progress * (wave.duration + wave.span))
+        return ProjectionTransform(CGAffineTransform(translationX: 0, y: wave.offset(at: date, position: position)))
+    }
+}
+
 /// Quantized viewport position keeps scroll geometry from writing state on
 /// every pixel. Both glyph reflow and the row-follow wave use the same delay.
 struct LyricsRowStagger: ViewModifier {
@@ -150,16 +169,34 @@ struct LyricsRowStagger: ViewModifier {
     let viewportHeight: CGFloat
     let wave: LyricsFollowWave?
     @State private var followRank = LyricsRowFollowRank()
+    @State private var animatedStart: Date?
 
     func body(content: Content) -> some View {
         let activeWave = LyricsStaggerTiming.clampSpan(span) > 0 ? wave : nil
         let following = activeWave != nil
         let position = followRank.position(following: following)
         let delay = LyricsStaggerTiming.delay(span: span, position: position)
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: activeWave == nil)) { context in
+        // A newly mounted lazy row must join an existing wave at its actual
+        // time. Overlapping waves and the 180 ms resize handoff also carry a
+        // partial offset, so they use absolute time instead of restarting at 0.
+        let moving = activeWave?.start == animatedStart ? activeWave : nil
+        let timed = moving == nil ? activeWave : nil
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: timed == nil)) { context in
+            let y = timed?.offset(at: context.date, position: position) ?? 0
             content
                 .environment(\.lyricsRowMotionDelay, delay)
-                .offset(y: activeWave?.offset(at: context.date, position: position) ?? 0)
+                .modifier(LyricsFollowTranslation(wave: moving, position: position, progress: moving == nil ? 0 : 1))
+                .transformEffect(CGAffineTransform(translationX: 0, y: timed?.direction == 0 ? 0 : y))
+                .offset(y: timed?.direction == 0 ? y : 0)
+        }
+        .onChange(of: activeWave?.start) { _, _ in
+            guard let wave = activeWave, wave.direction != 0, wave.carrySampleCount == 0 else {
+                var reset = Transaction(animation: nil)
+                reset.disablesAnimations = true
+                withTransaction(reset) { animatedStart = nil }
+                return
+            }
+            withAnimation(.linear(duration: wave.duration + wave.span)) { animatedStart = wave.start }
         }
         .onChange(of: following, initial: true) { _, active in
             followRank.setFollowing(active)

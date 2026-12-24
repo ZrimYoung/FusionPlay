@@ -98,7 +98,17 @@ import Foundation
         let legacy = DisplayMetadataResolver.resolveProjected(title: "touch her", artist: composite, album: "Example Album",
             lyricsText: headers + row, displayTitle: nil, displayArtist: nil, displayAlbum: nil)
         precondition(legacy.title == "A Synthetic Question (Explicit)")
-        checks += 4
+        let partial = DisplayMetadataResolver.resolveProjected(title: "", artist: "Raw Artist", album: "",
+            lyricsText: "[ti:Recovered Song]\n[00:01]Opening", displayTitle: nil,
+            displayArtist: "Verified Artist", displayAlbum: "Record")
+        precondition(partial.title == "Recovered Song" && partial.artist == "Verified Artist" && partial.album == "Record")
+        let ambiguous = DisplayMetadataResolver.resolveProjected(title: "", artist: "Artist", album: "",
+            lyricsText: "[ti:First]\n[ti:Second]\n[00:01]Opening", displayTitle: nil, displayArtist: "Artist", displayAlbum: nil)
+        precondition(ambiguous.title.isEmpty)
+        let omitted = DisplayMetadataResolver.resolveProjected(title: "", artist: "Artist", album: "",
+            lyricsText: "[ti:Should stay hidden]", displayTitle: "", displayArtist: "Artist", displayAlbum: nil)
+        precondition(omitted.title.isEmpty)
+        checks += 7
         print("PASS: \(checks) display-only metadata cases; trusted headers, bounded caption fragments, hyphens, ambiguity, normal titles and malformed inputs")
     }
 }

@@ -39,8 +39,12 @@ pub type EventEmitter = Arc<dyn Fn(Value) + Send + Sync + 'static>;
 static APPLE_SYNC_ADJUSTMENT_MS: AtomicI64 = AtomicI64::new(0);
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+const APPLE_SYNC_ADJUSTMENT_LIMIT_MS: i32 = if cfg!(target_os = "macos") { 500 } else { 200 };
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn set_apple_sync_adjustment_millis(millis: i32) {
-    APPLE_SYNC_ADJUSTMENT_MS.store(i64::from(millis.clamp(-200, 200)), Ordering::Release);
+    let value = millis.clamp(-APPLE_SYNC_ADJUSTMENT_LIMIT_MS, APPLE_SYNC_ADJUSTMENT_LIMIT_MS);
+    APPLE_SYNC_ADJUSTMENT_MS.store(i64::from(value), Ordering::Release);
 }
 
 #[cfg(target_os = "macos")]
@@ -3222,6 +3226,17 @@ fn random_hex_32() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn apple_sync_adjustment_uses_the_platform_limit() {
+        let limit = i64::from(super::APPLE_SYNC_ADJUSTMENT_LIMIT_MS);
+        for (input, expected) in [(i32::MIN, -limit), (-25, -25), (0, 0), (25, 25), (i32::MAX, limit)] {
+            super::set_apple_sync_adjustment_millis(input);
+            assert_eq!(super::APPLE_SYNC_ADJUSTMENT_MS.load(super::Ordering::Acquire), expected);
+        }
+        super::set_apple_sync_adjustment_millis(0);
+    }
+
     use super::{
         AdtsFramer, ClockFitPoint, MAX_RTSP_MESSAGE_BYTES, MIPLAY_RTP_CLOCK_HZ,
         MIPLAY_SAMPLE_RATE_HZ, MIPLAY_SOURCE_CHANNELS, MiPlayLatencyTelemetry, PcmQueue,

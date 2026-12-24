@@ -158,7 +158,9 @@ struct ReceiverPanel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Button(action: openMiniPlayer) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(displayMetadata.title.isEmpty ? "FusionPlay" : displayMetadata.title)
+                            Text(displayMetadata.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? (model.snapshot?.controlsAvailable == true ? L("正在投送") : "FusionPlay")
+                                : displayMetadata.title)
                                 .font(typography.font(size: 13, weight: .semibold)).lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
                             Text(menuSubtitle)
@@ -178,8 +180,8 @@ struct ReceiverPanel: View {
             }
             if !model.error.isEmpty {
                 Text(model.error).font(typography.font(size: NSFont.preferredFont(forTextStyle: .caption1).pointSize)).foregroundStyle(.red).textSelection(.enabled)
-            } else if model.controlMessage.hasPrefix("播放控制失败") {
-                Text(model.controlMessage).font(typography.font(size: NSFont.preferredFont(forTextStyle: .caption1).pointSize)).foregroundStyle(.red)
+            } else if !model.controlMessage.isEmpty {
+                Text(L(model.controlMessage)).font(typography.font(size: NSFont.preferredFont(forTextStyle: .caption1).pointSize)).foregroundStyle(.secondary)
             }
             HStack(spacing: 8) {
                 action("gearshape", label: L("设置")) {
@@ -344,6 +346,8 @@ struct PlayerView: View {
     @AppStorage("lyricsPageShowsTrackInfo") private var lyricsPageShowsTrackInfo = true
     @ObservedObject var model: ReceiverModel
     @State private var responsiveMotion: PlayerResponsiveMotionDriver
+    @AppStorage(PlayerBackdropPreferences.blurStrengthKey) private var backgroundBlurPercent = PlayerBackdropPreferences.defaultBlurStrength
+    @AppStorage(PlayerBackdropPreferences.lyricsBackgroundKey) private var lyricsBackgroundMode = PlayerLyricsBackgroundMode.artwork.rawValue
     init(model: ReceiverModel, responsiveMotion: PlayerResponsiveMotionDriver? = nil) {
         self.model = model
         _responsiveMotion = State(initialValue: responsiveMotion ?? PlayerResponsiveMotionDriver())
@@ -367,8 +371,12 @@ struct PlayerView: View {
     }
     private var lyricMode: LyricsDisplayMode { LyricsDisplayMode(rawValue: lyricsDisplayMode) ?? .automatic }
     private var showLyrics: Bool {
-        if narrowLayout == .original && coverLyricsExpandedByDragging { return true }
-        return lyricsVisibility.isVisible(mode: lyricMode, hasLyrics: model.lyricsAvailable)
+        lyricsVisibility.isVisible(mode: lyricMode, hasLyrics: model.lyricsAvailable)
+    }
+    // Dragging the cover grip changes only the narrow window's geometry.
+    // The wide window still follows the lyric preference and per-song button.
+    private var showCompactLyrics: Bool {
+        (narrowLayout == .original && coverLyricsExpandedByDragging) || showLyrics
     }
     private var stableTrackID: String { model.snapshot?.trackId ?? "" }
     private var connected: Bool { model.snapshot?.controlsAvailable == true }
@@ -380,7 +388,7 @@ struct PlayerView: View {
         (narrowLayout.isCover ? coverShowProgress : albumShowProgress) ?? legacyShowProgress
     }
     private var narrowPresentationLayout: NarrowPlayerLayout {
-        narrowLayout.isCover && !showLyrics ? .squarePaged : narrowLayout
+        narrowLayout.isCover && !showCompactLyrics ? .squarePaged : narrowLayout
     }
     private func horizontalInset(for width: CGFloat) -> CGFloat {
         min(80, 36 + max(0, width - 600) * 0.1)
@@ -390,8 +398,9 @@ struct PlayerView: View {
         return DisplayMetadata(title: model.snapshot?.title ?? "", artist: model.snapshot?.artist ?? "", album: model.snapshot?.album ?? "")
     }
     private var title: String {
-        if !displayMetadata.title.isEmpty { return displayMetadata.title }
-        return model.snapshot?.controlsAvailable == true ? L("手机正在投送") : L("等待你的音乐")
+        let name = displayMetadata.title
+        if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return name }
+        return connected ? L("正在投送") : L("等待你的音乐")
     }
     private var artist: String {
         if !displayMetadata.artist.isEmpty { return displayMetadata.artist }
@@ -426,8 +435,8 @@ struct PlayerView: View {
                     responsivePlayer(size: geometry.size)
                 }
             }
-            PlayerWindowBehavior(square: compact && (narrowLayout == .squarePaged || (narrowLayout == .original && !showLyrics)),
-                                 miniRequest: model.miniPlayerRequest, miniLyrics: showLyrics,
+            PlayerWindowBehavior(square: compact && (narrowLayout == .squarePaged || (narrowLayout == .original && !showCompactLyrics)),
+                                 miniRequest: model.miniPlayerRequest, miniLyrics: showCompactLyrics,
                                  dimButtons: compact && !showMiniControls,
                                  pinned: pinned, duration: reduceMotion ? 0 : (showMiniControls ? 0.25 : 0.65),
                                  layoutMode: narrowPresentationLayout, coverLyricsResizing: coverLyricsResizing, hasTrack: hasTrack,
@@ -444,7 +453,7 @@ struct PlayerView: View {
         }.overlay(alignment: .bottom) {
             GeometryReader { geometry in
                 if hasTrack && narrowLayout.isCover && geometry.size.width < NarrowPlayerPresentation.breakpoint {
-                    CoverLyricsResizeHandle(expanded: narrowLayout == .original && showLyrics,
+                    CoverLyricsResizeHandle(expanded: narrowLayout == .original && showCompactLyrics,
                         onDraggingChanged: { active in
                             var transaction = Transaction(animation: nil)
                             transaction.disablesAnimations = true
@@ -454,6 +463,14 @@ struct PlayerView: View {
                         .frame(height: 14)
                         .frame(maxHeight: .infinity, alignment: .bottom)
                 }
+            }
+        }.overlay(alignment: .top) {
+            if !model.controlMessage.isEmpty {
+                Text(L(model.controlMessage)).font(typography.font(size: 12))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.top, 44).allowsHitTesting(false)
             }
         }.frame(minWidth: 260, minHeight: 260)
             .ignoresSafeArea(.container, edges: .top)
@@ -500,6 +517,7 @@ struct PlayerView: View {
     }
     private func responsivePlayer(size: CGSize) -> some View {
         let compact = size.width < NarrowPlayerPresentation.breakpoint
+        let showLyrics = compact ? showCompactLyrics : self.showLyrics
         let expandedCover = narrowLayout == .original && showLyrics
         let paging = compact && !expandedCover && !coverLyricsResizing
         let playbackActive = !compact || expandedCover || compactPage == .playback
@@ -529,6 +547,9 @@ struct PlayerView: View {
         let input = PlayerCanvasMotionInput(pose: target, key: key)
         let lyricActive = target[.lyrics].opacity > 0.5
         return ZStack(alignment: .topLeading) {
+            if PlayerLyricsBackgroundMode.resolve(lyricsBackgroundMode) == .frosted {
+                PlayerCanvasLyricsMaterial(target: target, motion: responsiveMotion)
+            }
             // One playback subtree, including short-window native scrolling.
             ScrollView(.vertical) {
                 ZStack(alignment: .topLeading) {
@@ -616,7 +637,6 @@ struct PlayerView: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             coverLyricsExpandedByDragging = expanded
-            lyricsVisibility.request(expanded, mode: lyricMode, hasLyrics: model.lyricsAvailable)
             compactPage = .playback
             narrowPlayerLayout = (expanded ? NarrowPlayerLayout.original : .squarePaged).rawValue
         }
@@ -661,11 +681,11 @@ struct PlayerView: View {
     private func playerTools(compact: Bool, paged: Bool) -> some View {
         HStack(spacing: 4) {
             if showLyricsButton {
-                let selected = paged ? compactPage == .lyrics : showLyrics
+                let selected = paged ? compactPage == .lyrics : (compact ? showCompactLyrics : showLyrics)
                 Button {
                     if paged { requestCompactPage(selected ? .playback : .lyrics) }
                     else {
-                        coverLyricsExpandedByDragging = false
+                        if compact { coverLyricsExpandedByDragging = false }
                         lyricsVisibility.request(!selected, mode: lyricMode, hasLyrics: model.lyricsAvailable)
                     }
                 } label: {
@@ -695,7 +715,8 @@ struct PlayerView: View {
     private func lyricsPanel(compact: Bool, presentationActive: Bool = true, geometryInteractionActive: Bool = false) -> some View {
         let track = model.snapshot?.trackId
         let trackTitle = model.snapshot?.title
-        return LyricsView(document: model.lyrics, positionMs: model.displayedPositionMs,
+        return PlaybackClockView(model: model, active: presentationActive) { position in
+            LyricsView(document: model.lyrics, positionMs: position,
                           loading: model.lyricsLoading, connected: model.snapshot?.controlsAvailable == true,
                           compact: compact, canSeek: model.canSeek, presentationActive: presentationActive,
                           geometryInteractionActive: geometryInteractionActive || (compact && narrowLayout.isCover && coverLyricsResizing)) { position in
@@ -703,6 +724,7 @@ struct PlayerView: View {
             let sameTrack = (track?.isEmpty == false) ? track == model.snapshot?.trackId : trackTitle == model.snapshot?.title
             guard sameTrack else { return }
             model.seek(to: position)
+            }
         }.id((track?.isEmpty == false ? track : trackTitle) ?? "")
     }
     private func miniBackdrop(size: CGSize, controlsHeight: CGFloat, artworkMode: ContentMode = .fill) -> some View {
@@ -718,7 +740,7 @@ struct PlayerView: View {
                 ForEach(0..<4) { step in
                     let start = fadeStart + (1 - fadeStart) * CGFloat(step) / 4
                     let end = fadeStart + (1 - fadeStart) * CGFloat(step + 1) / 4
-                    CachedArtworkBlur(artwork: artwork, kind: .cover(step: step), loading: model.artworkLoading)
+                    CachedArtworkBlur(artwork: artwork, kind: .cover(step: step), loading: model.artworkLoading, strengthPercent: backgroundBlurPercent)
                         .frame(width: size.width, height: size.height)
                         .clipped()
                         .mask(LinearGradient(stops: [
@@ -743,7 +765,7 @@ struct PlayerView: View {
                                             Color(red: 0.08, green: 0.10, blue: 0.16)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing)
                     if let artwork = model.artwork {
-                        CachedArtworkBlur(artwork: artwork, kind: .ambient, loading: model.artworkLoading)
+                        CachedArtworkBlur(artwork: artwork, kind: .ambient, loading: model.artworkLoading, strengthPercent: backgroundBlurPercent)
                             .frame(width: geometry.size.width, height: geometry.size.height)
                             .scaleEffect(1.15)
                         Color.black.opacity(colorContrast == .increased ? 0.72 : 0.48)

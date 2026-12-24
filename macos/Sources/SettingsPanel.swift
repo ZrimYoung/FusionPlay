@@ -189,6 +189,13 @@ struct SettingsPanel: View {
                     }
                 }
                 Section {
+                    Toggle(L("打开应用后自动接收"), isOn: $model.autoStartReceiving)
+                        .accessibilityIdentifier("settings.receiver.auto-start")
+                        .disabled(!model.initialized)
+                } footer: {
+                    Text(L("下次打开应用时生效。"))
+                }
+                Section {
                     LabeledContent(L("状态"), value: L(model.phaseLabel))
                 } footer: {
                     Text(L("重新连接后，可能需要在手机上重新选择此设备。全屋播放请在手机中添加 Mac。"))

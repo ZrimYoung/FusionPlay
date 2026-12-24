@@ -224,6 +224,11 @@ impl ReceiverController {
         self.hub.send_confirmed(action, timeout)
     }
 
+    /// Desktop player state arrives through the session's playback events.
+    pub fn uses_reported_playback_state(&self) -> bool {
+        self.hub.uses_reported_playback_state()
+    }
+
     /// Immediately mutes receiver-side MiPlay output without tearing down the
     /// phone connection. The suspension is inherited by replacement media
     /// sessions until [`Self::resume_output`] explicitly releases ownership.

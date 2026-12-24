@@ -50,9 +50,37 @@ final class ReceiverModel: ObservableObject {
     @Published var syncAdjustmentError = ""
     @Published var initialized = false
     @Published var wantsReceiving = false
+    @Published var autoStartReceiving = true {
+        didSet {
+            guard autoStartReceiving != oldValue, initialized, let startupPreferences else { return }
+            ReceiverStartupPreference.save(autoStartReceiving, in: startupPreferences)
+        }
+    }
+    @Published private(set) var syncAdjustmentOutputID = ""
+    @Published private(set) var syncAdjustmentOutputName = ""
+    private var syncCalibrationRevision: UInt64 = 0
+    private var activeCalibrationSave: UInt64?
+    private var startupPreferences: UserDefaults?
+    var playbackClockSuspended: Bool { sleeping || terminating }
+    var syncAdjustmentAvailable: Bool {
+        initialized && !busy && !syncAdjustmentBusy && !sleeping && !terminating
+            && !syncAdjustmentOutputID.isEmpty
+            && outputDevice == appliedSettings?.outputDevice
+            && outputs.first { outputDevice.isEmpty ? $0.isDefault : $0.id == outputDevice }?.id == syncAdjustmentOutputID
+    }
     @Published var controlBusy = false
     @Published var seekMessage = ""
-    @Published var controlMessage = ""
+    @Published private(set) var controlMessage = ""
+    private var controlMessageExpiry: Task<Void, Never>?
+    private func showControlMessage(_ message: String) {
+        controlMessageExpiry?.cancel()
+        controlMessage = message
+        guard !message.isEmpty else { return }
+        controlMessageExpiry = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+            self?.controlMessage = ""
+        }
+    }
     @Published private(set) var lyrics = LyricsDocument("")
     @Published private(set) var lyricsLoading = false
     @Published private(set) var lyricsAvailable = false
@@ -83,16 +111,28 @@ final class ReceiverModel: ObservableObject {
 #if FUSIONPLAY_UI_CHECKS
     // Render production views in an isolated test process without starting a receiver,
     // observing workspace events, or registering a system media session.
-    static func preview(_ state: Snapshot, artwork: NSImage?, root: URL) -> ReceiverModel {
-        ReceiverModel(preview: state, artwork: artwork, root: root)
+    static func preview(_ state: Snapshot, artwork: NSImage?, root: URL, preferences: UserDefaults? = nil) -> ReceiverModel {
+        ReceiverModel(preview: state, artwork: artwork, root: root, preferences: preferences)
     }
     var previewControlCommand: ((PlaybackCommand) -> Void)?
+    func previewCalibration(outputID: String, selected: String, applied: String, devices: [AudioDevice]) {
+        outputs = devices; outputDevice = selected
+        appliedSettings = Settings(name: name, interfaceName: interfaceName, outputDevice: applied, volume: 50)
+        applySyncCalibration(.success(OutputSyncCalibration(outputDeviceId: outputID, adjustmentMs: -35)), force: true)
+    }
+    func previewResetPlaybackClock() {
+        guard let source = playbackTimeline.source else { return }
+        playbackTimeline.cancel(); playbackTimeline.resetPosition()
+        playbackTimeline.observe(source, now: ProcessInfo.processInfo.systemUptime)
+    }
     func previewLyricsUpdate(_ state: Snapshot) {
         snapshot = state
         updateLyrics(state)
     }
-    private init(preview state: Snapshot, artwork: NSImage?, root: URL) {
+    private init(preview state: Snapshot, artwork: NSImage?, root: URL, preferences: UserDefaults?) {
         self.root = root; self.snapshot = state; self.artwork = artwork
+        self.startupPreferences = preferences
+        self.autoStartReceiving = preferences.map { ReceiverStartupPreference.isEnabled(in: $0) } ?? true
         self.initialized = true; self.wantsReceiving = true
         self.lyrics = LyricsDocument(state.lyricsText)
         self.lyricsAvailable = !self.lyrics.lines.isEmpty
@@ -105,22 +145,25 @@ final class ReceiverModel: ObservableObject {
     private init() {
         root = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/FusionPlay", isDirectory: true)
+        startupPreferences = .standard
+        autoStartReceiving = ReceiverStartupPreference.isEnabled()
         let data = root.appendingPathComponent("data").path
         backend.async { [weak self] in
             do {
                 let receiver = try Receiver(dataDirectory: data)
                 let settings = receiver.settings()
-                let syncAdjustment = try receiver.syncAdjustment()
+                let calibration = Result { try receiver.outputSyncCalibration() }
                 let networks = try networkInterfaces()
                 let outputs = try audioDevices()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.terminating else { return }
                     self.receiver = receiver
-                    self.syncAdjustment = Double(syncAdjustment)
+                    self.appliedSettings = settings
                     self.name = settings.name; self.interfaceName = settings.interfaceName
                     self.outputDevice = settings.outputDevice
                     self.volumeInteraction.observe(Double(settings.volume))
                     self.networks = networks; self.outputs = outputs
+                    self.applySyncCalibration(calibration, force: true)
                     self.snapshot = receiver.snapshot()
                     let listener = ReceiverEvents(self); self.listener = listener
                     self.subscription = receiver.subscribe(listener: listener)
@@ -130,7 +173,7 @@ final class ReceiverModel: ObservableObject {
                     }
                     // Start once after restoring persisted settings and subscribing.
                     // Reopening a window must not override a user's explicit stop.
-                    self.start()
+                    if self.autoStartReceiving { self.start() }
                 }
             } catch { DispatchQueue.main.async { [weak self] in self?.error = String(describing: error) } }
         }
@@ -168,7 +211,7 @@ final class ReceiverModel: ObservableObject {
             connected: state.controlsAvailable, playing: state.phase == .playing), now: ProcessInfo.processInfo.systemUptime)
         if !playbackTimeline.isPending { seekExpiryTask?.cancel() }
         volumeInteraction.observe(Double(state.volume))
-        if !state.controlsAvailable { controlMessage = "" }
+        if !state.controlsAvailable && !controlMessage.isEmpty { showControlMessage("") }
         updateLyrics(state)
         updateArtwork(state)
         if busy || sleeping { systemMedia.clear() }
@@ -186,7 +229,7 @@ final class ReceiverModel: ObservableObject {
         }
 #endif
         guard let receiver, canControl, !terminating else { return }
-        controlBusy = true; controlMessage = "正在发送到手机…"
+        controlBusy = true; showControlMessage("")
         if let snapshot { systemMedia.update(snapshot, busy: true, artwork: artworkLoading ? nil : artwork, canSeek: false) }
         backend.async { [weak self] in
             do {
@@ -194,13 +237,15 @@ final class ReceiverModel: ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.terminating else { return }
                     self.controlBusy = false
-                    self.controlMessage = outcome.confirmed ? "手机已确认" : "指令已发送，手机尚未确认"
                     self.accept(receiver.snapshot())
+                    if self.snapshot?.controlsAvailable == true && !outcome.confirmed {
+                        self.showControlMessage(outcome.dispatched ? "播放源尚未确认操作" : "播放控制失败")
+                    }
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.terminating else { return }
-                    self.controlBusy = false; self.controlMessage = "播放控制失败：\(error)"
+                    self.controlBusy = false; self.showControlMessage("播放控制失败")
                     self.accept(receiver.snapshot())
                 }
             }
@@ -408,21 +453,45 @@ final class ReceiverModel: ObservableObject {
             _ = try? handle.seekToEnd(); try? handle.write(contentsOf: data)
         }
     }
-    func saveSyncAdjustment() {
-        guard let receiver, initialized, !syncAdjustmentBusy, !terminating else { return }
+    private func applySyncCalibration(_ result: Result<OutputSyncCalibration, Error>, force: Bool) {
+        guard !terminating else { return }
+        switch result {
+        case .success(let calibration):
+            let changedOutput = syncAdjustmentOutputID != calibration.outputDeviceId
+            if force || changedOutput {
+                syncAdjustmentOutputID = calibration.outputDeviceId
+                syncAdjustment = Double(calibration.adjustmentMs)
+                syncAdjustmentError = ""
+            }
+            let label = outputs.first { $0.id == calibration.outputDeviceId }?.name ?? ""
+            if syncAdjustmentOutputName != label { syncAdjustmentOutputName = label }
+        case .failure(let error):
+            if force { syncAdjustmentOutputID = ""; syncAdjustmentOutputName = "" }
+            syncAdjustmentError = String(describing: error)
+        }
+    }
+    func saveSyncAdjustment(expectedOutputID: String? = nil) {
+        guard let receiver, syncAdjustmentAvailable else { return }
+        guard expectedOutputID == nil || expectedOutputID == syncAdjustmentOutputID else { return }
+        guard syncAdjustment.isFinite, (-500...500).contains(syncAdjustment) else {
+            syncAdjustmentError = "请输入 −500 到 500 之间的整数。"
+            return
+        }
         let value = Int32(syncAdjustment.rounded())
+        let outputID = syncAdjustmentOutputID
+        syncCalibrationRevision &+= 1
+        let request = syncCalibrationRevision
+        activeCalibrationSave = request
         syncAdjustmentBusy = true; syncAdjustmentError = ""
         backend.async { [weak self] in
-            do {
-                try receiver.setSyncAdjustment(millis: value)
-                DispatchQueue.main.async { [weak self] in self?.syncAdjustmentBusy = false }
-            } catch {
-                let stored = try? receiver.syncAdjustment()
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    if let stored { self.syncAdjustment = Double(stored) }
-                    self.syncAdjustmentBusy = false
-                    self.syncAdjustmentError = String(describing: error)
+            let outcome = Result { try receiver.setOutputSyncCalibration(expectedOutputDeviceId: outputID, millis: value) }
+            let stored = Result { try receiver.outputSyncCalibration() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.terminating, self.activeCalibrationSave == request else { return }
+                self.activeCalibrationSave = nil; self.syncAdjustmentBusy = false
+                if self.syncCalibrationRevision == request {
+                    self.applySyncCalibration(stored, force: true)
+                    if case .failure(let error) = outcome { self.syncAdjustmentError = String(describing: error) }
                 }
             }
         }
@@ -436,19 +505,28 @@ final class ReceiverModel: ObservableObject {
     private func start(_ settings: Settings) {
         guard let receiver, !busy, !sleeping, !terminating else { return }
         busy = true; error = ""
-        seekExpiryTask?.cancel(); playbackTimeline.cancel()
+        syncCalibrationRevision &+= 1
+        let calibrationRequest = syncCalibrationRevision
+        seekExpiryTask?.cancel(); playbackTimeline.cancel(); playbackTimeline.resetPosition()
         systemMedia.clear()
         backend.async { [weak self] in
             do {
                 try receiver.start(settings: settings)
+                let calibration = Result { try receiver.outputSyncCalibration() }
                 let state = receiver.snapshot()
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.busy = false; self.accept(state)
+                    if self.syncCalibrationRevision == calibrationRequest { self.applySyncCalibration(calibration, force: true) }
                     self.signature = self.deviceSignature(settings: settings)
                 }
             } catch {
-                DispatchQueue.main.async { [weak self] in self?.busy = false; self?.error = String(describing: error); self?.accept(receiver.snapshot()) }
+                let calibration = Result { try receiver.outputSyncCalibration() }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.terminating else { return }
+                    self.busy = false; self.error = String(describing: error); self.accept(receiver.snapshot())
+                    if self.syncCalibrationRevision == calibrationRequest { self.applySyncCalibration(calibration, force: true) }
+                }
             }
         }
     }
@@ -459,7 +537,7 @@ final class ReceiverModel: ObservableObject {
     private func stopCore() {
         guard let receiver else { return }
         busy = true
-        seekExpiryTask?.cancel(); playbackTimeline.cancel()
+        seekExpiryTask?.cancel(); playbackTimeline.cancel(); playbackTimeline.resetPosition()
         systemMedia.clear()
         backend.async { [weak self] in
             receiver.stop()
@@ -501,12 +579,18 @@ final class ReceiverModel: ObservableObject {
     }
     func refreshDevices() {
         guard initialized, !busy, !sleeping else { return }
+        let calibrationRequest = syncCalibrationRevision
+        let receiverForCalibration = receiver
         backend.async { [weak self] in
             do {
                 let nets = try networkInterfaces(); let audio = try audioDevices()
+                let calibration = receiverForCalibration.map { receiver in Result { try receiver.outputSyncCalibration() } }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.busy, !self.sleeping, !self.terminating else { return }
                     self.networks = nets; self.outputs = audio
+                    if self.syncCalibrationRevision == calibrationRequest, !self.syncAdjustmentBusy, let calibration {
+                        self.applySyncCalibration(calibration, force: false)
+                    }
                     guard self.wantsReceiving, let settings = self.appliedSettings else { return }
                     let current = self.deviceSignature(settings: settings)
                     if current != self.signature {
@@ -534,8 +618,8 @@ final class ReceiverModel: ObservableObject {
     }
     func openLogs() { NSWorkspace.shared.open(root.appendingPathComponent("logs")) }
     func terminate(completion: @escaping @MainActor @Sendable () -> Void) {
-        terminating = true; artworkTask?.cancel(); volumeAckTask?.cancel(); lyricsTask?.cancel()
-        seekExpiryTask?.cancel(); playbackTimeline.cancel(); systemMedia.shutdown()
+        terminating = true; controlMessageExpiry?.cancel(); artworkTask?.cancel(); volumeAckTask?.cancel(); lyricsTask?.cancel()
+        seekExpiryTask?.cancel(); playbackTimeline.cancel(); playbackTimeline.resetPosition(); systemMedia.shutdown()
         timer?.invalidate(); timer = nil; wantsReceiving = false
         // AppKit must receive the termination reply after terminateLater returns,
         // including when startup failed before a receiver was constructed.

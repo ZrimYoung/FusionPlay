@@ -52,7 +52,7 @@ enum DisplayMetadataResolver {
     }
 
     /// Prefer the protocol projection when supplied. An explicit empty value
-    /// is meaningful; only a source with no projection uses the legacy resolver.
+    /// suppresses a caption. A missing title can still use the current LRC.
     static func resolveProjected(title: String, artist: String, album: String, lyricsText: String,
                                  displayTitle: String?, displayArtist: String?, displayAlbum: String?,
                                  correctLyricTitles: Bool = true) -> DisplayMetadata {
@@ -61,7 +61,18 @@ enum DisplayMetadataResolver {
         guard displayTitle != nil || displayArtist != nil || displayAlbum != nil else {
             return resolve(title: title, artist: artist, album: album, lyricsText: lyricsText)
         }
+#if os(macOS)
+        // Artist/album updates can precede the title. Only fill an absent
+        // field, never replace an explicitly suppressed caption or a raw name.
+        let resolvedTitle: String
+        if displayTitle == nil && trim(title).isEmpty {
+            resolvedTitle = resolve(title: title, artist: artist, album: album, lyricsText: lyricsText).title
+        } else {
+            resolvedTitle = displayTitle ?? title
+        }
+#else
         let resolvedTitle = displayTitle ?? title
+#endif
         let resolvedArtist = displayArtist ?? artist
         let resolvedAlbum = displayAlbum ?? album
         return DisplayMetadata(title: resolvedTitle, artist: resolvedArtist, album: resolvedAlbum,

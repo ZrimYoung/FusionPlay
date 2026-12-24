@@ -3,7 +3,6 @@ import SwiftUI
 
 /// A source-only lyric presentation. It never downloads or persists lyrics.
 struct LyricsView: View {
-    @Environment(\.appTypography) private var typography
     let document: LyricsDocument
     let positionMs: UInt64?
     let loading: Bool
@@ -18,20 +17,68 @@ struct LyricsView: View {
     var checkVoiceOver: Bool? = nil
 #endif
 
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var systemVoiceOver
+    @State private var followPosition = LyricsFollowPosition()
+
+    private var reduceMotion: Bool {
+#if FUSIONPLAY_UI_CHECKS
+        return checkReduceMotion ?? systemReduceMotion
+#else
+        return systemReduceMotion
+#endif
+    }
+    private var voiceOver: Bool {
+#if FUSIONPLAY_UI_CHECKS
+        return checkVoiceOver ?? systemVoiceOver
+#else
+        return systemVoiceOver
+#endif
+    }
+
+    // Keep exact playback time for a partial source update, but pass only
+    // the resolved reading state through to the scroll view and its rows.
+    var body: some View {
+        let position = followPosition.current(positionMs, connected: connected)
+        let index = position.flatMap { document.activeLineIndex(at: $0) }
+        LyricsViewport(document: document, activeIndex: index, hasPosition: position != nil,
+                       loading: loading, connected: connected, compact: compact, canSeek: canSeek,
+                       presentationActive: presentationActive, geometryInteractionActive: geometryInteractionActive,
+                       seek: seek, reduceMotion: reduceMotion, voiceOver: voiceOver)
+            .onChange(of: positionMs, initial: true) { _, position in
+                followPosition.observe(position, connected: connected)
+            }
+            .onChange(of: connected) { _, connected in
+                followPosition.observe(positionMs, connected: connected)
+            }
+    }
+}
+
+private struct LyricsViewport: View {
+    let document: LyricsDocument
+    let activeIndex: Int?
+    let hasPosition: Bool
+    let loading: Bool
+    let connected: Bool
+    let compact: Bool
+    let canSeek: Bool
+    let presentationActive: Bool
+    let geometryInteractionActive: Bool
+    let seek: (UInt64) -> Void
+    let reduceMotion: Bool
+    let voiceOver: Bool
+    @Environment(\.appTypography) private var typography
     @AppStorage("appLanguage") private var language = "zh-Hans"
     @AppStorage("staggerLyricMotion") private var staggerLyricMotion = LyricsStaggerTiming.defaultEnabled
     @AppStorage("lyricStaggerMilliseconds") private var lyricStaggerMilliseconds = LyricsStaggerTiming.defaultMilliseconds
     @AppStorage("lyricLineMoveMilliseconds") private var lyricLineMoveMilliseconds = LyricsStaggerTiming.defaultMoveMilliseconds
     @AppStorage("lyricsFontScalePercent") private var lyricsFontScalePercent = LyricsTypography.defaultScalePercent
-    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.accessibilityVoiceOverEnabled) private var systemVoiceOver
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var browsing = false
     @GestureState private var dragging = false
     @State private var browsingRevision = 0
     @State private var followRequestRevision: Int?
-    @State private var followPosition = LyricsFollowPosition()
     @State private var liveResizing = false
     @State private var viewportSettling = false
     @State private var viewportRevision = 0
@@ -52,25 +99,6 @@ struct LyricsView: View {
         return LyricsStaggerTiming.span(milliseconds: lyricStaggerMilliseconds)
     }
 
-    private var reduceMotion: Bool {
-#if FUSIONPLAY_UI_CHECKS
-        return checkReduceMotion ?? systemReduceMotion
-#else
-        return systemReduceMotion
-#endif
-    }
-    private var voiceOver: Bool {
-#if FUSIONPLAY_UI_CHECKS
-        return checkVoiceOver ?? systemVoiceOver
-#else
-        return systemVoiceOver
-#endif
-    }
-
-    private var activeIndex: Int? {
-        guard let position = followPosition.current(positionMs, connected: connected) else { return nil }
-        return document.activeLineIndex(at: position)
-    }
     private var activeID: Int? {
         activeIndex.map { document.lines[$0].id }
     }
@@ -257,7 +285,6 @@ struct LyricsView: View {
                 }
             }
         }
-        .onAppear { followPosition.observe(positionMs, connected: connected) }
         .task(id: followWave?.start) {
             guard let wave = followWave else { return }
             do { try await Task.sleep(nanoseconds: UInt64(max(0, wave.end.timeIntervalSinceNow) * 1_000_000_000)) }
@@ -268,11 +295,7 @@ struct LyricsView: View {
         .onChange(of: staggerSpan) { _, _ in clearFollowWave() }
         .onChange(of: lineMoveDuration) { _, _ in clearFollowWave() }
         .onChange(of: lyricsFontScalePercent) { _, _ in viewportChanged() }
-        .onChange(of: positionMs) { _, position in
-            followPosition.observe(position, connected: connected)
-        }
         .onChange(of: connected) { _, connected in
-            followPosition.observe(positionMs, connected: connected)
             if !connected { resetBrowsing() }
         }
         .onDisappear {
@@ -439,7 +462,7 @@ struct LyricsView: View {
         // appear/document callbacks captured before the activity began.
         guard presentationActive, !browsing, !dragging, !voiceOver, !resizing, !viewportSettling else { return }
         // Unknown progress is not an instruction to jump to the first line.
-        guard document.isTimed, followPosition.current(positionMs, connected: connected) != nil else { return }
+        guard document.isTimed, hasPosition else { return }
         guard let id = activeID ?? document.lines.first?.id else { return }
         let anchor = UnitPoint(x: 0.5, y: 0.32)
         if animated, staggerSpan > 0, let previousID, (1...2).contains(abs(id - previousID)) {

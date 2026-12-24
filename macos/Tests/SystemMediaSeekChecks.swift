@@ -7,6 +7,9 @@ enum SystemMediaSeekChecks {
         state.controlsAvailable = true; state.phase = .playing
         state.trackId = "raw-track-A"; state.title = "Raw transport title"
         state.durationMs = 120_000; state.positionMs = 5_000
+        let blank = DisplayMetadata(title: "  ", artist: "Artist", album: "")
+        precondition(MediaPresentation(state, metadata: blank)?.title == L("正在投送"))
+        precondition(MediaPresentation(state)?.title == "Raw transport title")
         let track = MediaSeekTrack(state)!
         let request = track.request(at: 17.25)!
         precondition(request.positionMs == 17_250)

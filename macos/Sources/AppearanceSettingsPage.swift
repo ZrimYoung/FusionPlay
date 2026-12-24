@@ -33,6 +33,8 @@ struct AppearanceSettingsPage: View {
     @AppStorage("playerLyricsDisplayMode") private var lyricsDisplayMode = "automatic"
     @AppStorage("playerProgressColorMode") private var progressColorMode = "white"
     @AppStorage("playerProgressCustomHex") private var customHex = PlayerAppearance.defaultCustomHex
+    @AppStorage(PlayerBackdropPreferences.blurStrengthKey) private var artworkBlurPercent = PlayerBackdropPreferences.defaultBlurStrength
+    @AppStorage(PlayerBackdropPreferences.lyricsBackgroundKey) private var lyricsBackgroundMode = PlayerLyricsBackgroundMode.artwork.rawValue
     @AppStorage(MenuPanelBackgroundStyle.storageKey) private var menuBackgroundStyle = MenuPanelBackgroundStyle.defaultValue.rawValue
     @AppStorage("appLanguage") private var language = "zh-Hans"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -79,6 +81,7 @@ struct AppearanceSettingsPage: View {
                     scopedPlaybackSection
                     playerWindowSection
                     playbackSection
+                    backgroundSection
                 case .lyrics:
                     lyricsSection
                     LyricsStaggerSettingsSection()
@@ -158,6 +161,15 @@ struct AppearanceSettingsPage: View {
 
     private var lyricsSection: some View {
         Section(L("歌词")) {
+            Picker(L("歌词背景"), selection: Binding(
+                get: { PlayerLyricsBackgroundMode.resolve(lyricsBackgroundMode).rawValue },
+                set: { lyricsBackgroundMode = $0 }
+            )) {
+                ForEach(PlayerLyricsBackgroundMode.allCases, id: \.rawValue) { mode in
+                    Text(L(mode.title)).tag(mode.rawValue)
+                }
+            }.pickerStyle(.menu).controlSize(.small)
+                .accessibilityIdentifier("settings.appearance.lyrics.background")
             Picker(L("歌词"), selection: Binding(
                 get: { (LyricsDisplayMode(rawValue: lyricsDisplayMode) ?? .automatic).rawValue },
                 set: { lyricsDisplayMode = $0 }
@@ -173,6 +185,27 @@ struct AppearanceSettingsPage: View {
                 .accessibilityIdentifier("settings.appearance.lyrics.title-correction")
                 .onChange(of: correctLyricTitles) { _, _ in onTitleCorrectionChanged() }
                 .help(L("手机用歌词更新歌名时，尝试恢复真实歌名；无法确认时保留原始信息。"))
+        }
+    }
+
+    private var backgroundSection: some View {
+        Section {
+            VStack(spacing: 8) {
+                LabeledContent(L("背景模糊强度")) {
+                    Text("\(PlayerBackdropPreferences.clampBlurStrength(artworkBlurPercent))%")
+                        .font(typography.font(size: 12)).monospacedDigit().foregroundStyle(.secondary)
+                }
+                Slider(value: Binding(
+                    get: { Double(PlayerBackdropPreferences.clampBlurStrength(artworkBlurPercent)) },
+                    set: { artworkBlurPercent = PlayerBackdropPreferences.clampBlurStrength(Int($0.rounded())) }
+                ), in: 0...100)
+                    .labelsHidden().accessibilityLabel(L("背景模糊强度"))
+                    .accessibilityIdentifier("settings.appearance.player.blur-strength")
+            }
+        } header: {
+            Text(L("播放器背景"))
+        } footer: {
+            Text(L("调整封面图片背景的模糊程度，不改变专辑封面。"))
         }
     }
 

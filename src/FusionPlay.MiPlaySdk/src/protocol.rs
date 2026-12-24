@@ -199,6 +199,7 @@ struct ActiveSession {
     remote_ip: IpAddr,
     sender: Sender<Outgoing>,
     playback_gate: PlaybackGate,
+    reported_playback_state: bool,
     next_notification_sequence: Arc<AtomicU32>,
 }
 
@@ -345,6 +346,11 @@ impl ControlHub {
     }
 
     fn preferred_control_route(&self, active: &ActiveSession) -> Option<ControlRoute> {
+        // MiPlay Desktop listens on the stream's own runtime control socket.
+        // A newer discovery connection from the same IP must not take it over.
+        if active.reported_playback_state {
+            return None;
+        }
         self.control_routes.lock().ok().and_then(|routes| {
             routes
                 .iter()
@@ -527,7 +533,11 @@ impl ControlHub {
             // becoming permanently stuck on the same key. Any later source
             // state or advancing position still reconciles this value after
             // the pause settling window has excluded queued stale progress.
-            active.playback_gate.set_paused(paused);
+            // Desktop sources send SET_MEDIA_STATE on actual player changes.
+            // A queued key alone must never mute just this receiver.
+            if !active.reported_playback_state {
+                active.playback_gate.set_paused(paused);
+            }
             dispatch.recent_playback = Some(RecentPlaybackDispatch {
                 session_id: active.id,
                 paused,
@@ -611,6 +621,7 @@ impl ControlHub {
             remote_ip,
             sender,
             playback_gate: playback_gate.clone(),
+            reported_playback_state: false,
             next_notification_sequence,
         });
         if let Ok(mut effects) = self.remote_effects.lock() {
@@ -661,6 +672,20 @@ impl ControlHub {
         true
     }
 
+    pub(crate) fn uses_reported_playback_state(&self) -> bool {
+        self.active.lock().is_ok_and(|active| {
+            active.as_ref().is_some_and(|session| session.reported_playback_state)
+        })
+    }
+
+    fn observe_media_state(&self, sender: u64, active_id: u64, paused: bool) -> bool {
+        if self.uses_reported_playback_state() {
+            // Only the socket that opened this desktop stream owns its state.
+            return sender == active_id && self.observe_playback(active_id, paused);
+        }
+        self.observe_playback_snapshot(active_id, paused)
+    }
+
     fn observe_playback_snapshot(&self, id: u64, paused: bool) -> bool {
         let target = self.active.lock().ok().and_then(|active| {
             active
@@ -689,7 +714,17 @@ impl ControlHub {
     }
 
     fn project_media_info(&self, id: u64, source: IpAddr, body: &[u8]) -> Option<Value> {
-        let mut event = media_info_event(body)?;
+        let value = media_info_value(body)?;
+        let desktop = cfg!(target_os = "macos") && is_desktop_media(&value);
+        // The desktop system-audio placeholder carries no song identity.
+        let desktop_song = desktop && value["id"].as_str().is_some_and(|id| !id.is_empty());
+        if desktop
+            && let Ok(mut active) = self.active.lock()
+            && let Some(session) = active.as_mut().filter(|session| session.id == id)
+        {
+            session.reported_playback_state = true;
+        }
+        let mut event = media_info_event(value);
         let completions = {
             let Ok(mut effects) = self.remote_effects.lock() else {
                 return Some(event);
@@ -728,7 +763,9 @@ impl ControlHub {
                 *updated = now;
                 pending
             };
-            metadata.projection.apply_with_navigation(&mut event, navigation_position.is_some());
+            metadata.projection.apply_with_navigation(
+                &mut event, navigation_position.is_some(), desktop_song,
+            );
             if event["track_transition"] == "new"
                 && event["position_ms"].as_u64().is_none_or(|position| position == 0)
                 && let Some(position) = navigation_position
@@ -1910,7 +1947,7 @@ fn run_session(
                 if let Some(active_session_id) =
                     hub.active_source_session_id(session_id, remote.ip())
                     && let Some(playing) = decode_playback_state(&frame.body)
-                    && hub.observe_playback_snapshot(active_session_id, !playing)
+                    && hub.observe_media_state(session_id, active_session_id, !playing)
                 {
                     emit_playback(playing, true, &events);
                 }
@@ -2534,8 +2571,21 @@ fn media_track_id(value: &Value, lyrics: Option<&str>) -> (Option<String>, &'sta
     (metadata_identity(title, artist, album), "metadata")
 }
 
-fn media_info_event(body: &[u8]) -> Option<Value> {
-    let value = media_info_value(body)?;
+// Match MiPlayMediaSnapshot.TrackId, not a device name, user language, or
+// a 64-character ID alone. The desktop source emits this record after OPEN.
+// HyperOS can replay obsolete paused snapshots and keeps its existing policy.
+fn is_desktop_media(value: &Value) -> bool {
+    let (Some(id), Some(source), Some(title), Some(artist), Some(album)) = (
+        value["id"].as_str(), value["mSourceName"].as_str(), value["mTitle"].as_str(),
+        value["mArtist"].as_str(), value["mAlbum"].as_str(),
+    ) else { return false };
+    if id.is_empty() {
+        return source == "MiPlay Desktop" && title == "System Audio" && artist.is_empty() && album.is_empty();
+    }
+    id.len() == 64 && id == hex::encode_upper(Sha256::digest([source, title, artist, album].join("\u{1f}")))
+}
+
+fn media_info_event(value: Value) -> Value {
     let lyrics = media_lyrics(&value);
     let raw_title = json_string_field(&value, &["mTitle", "title"]).unwrap_or("");
     let raw_artist = json_string_field(&value, &["mArtist", "artist"]).unwrap_or("");
@@ -2586,7 +2636,7 @@ fn media_info_event(body: &[u8]) -> Option<Value> {
     )
     .map(|artwork| Value::String(artwork.to_owned()))
     .unwrap_or(Value::Null);
-    Some(json!({
+    json!({
         "event": "media_info",
         "source": "xiaomi",
         "track_id": track_id,
@@ -2609,13 +2659,13 @@ fn media_info_event(body: &[u8]) -> Option<Value> {
             &value,
             &["mMetaChangeType", "metaChangeType"],
         ),
-    }))
+    })
 }
 
 #[cfg(test)]
 fn emit_media_info(body: &[u8], events: &EventEmitter) {
-    if let Some(event) = media_info_event(body) {
-        events(event);
+    if let Some(value) = media_info_value(body) {
+        events(media_info_event(value));
     }
 }
 
@@ -2919,6 +2969,60 @@ mod tests {
         assert_eq!(pause.command, NOTIFY);
         assert_eq!(pause.sequence, 9);
         assert_eq!(pause.body, b"\x09key-pause\x00\x01");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_transport_waits_for_source_playback_and_never_implicitly_mutes() {
+        let hub = ControlHub::new(Arc::new(AtomicU32::new(100)));
+        let source = Ipv4Addr::LOCALHOST.into();
+        let (sender, frames) = mpsc::channel();
+        let gate = hub.activate(41, source, sender, control_notification_sequence());
+        use sha2::Digest;
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "mSourceName": "Example Player", "mTitle": "Song", "mArtist": "Artist", "mAlbum": "",
+            "id": hex::encode_upper(sha2::Sha256::digest(b"Example Player\x1fSong\x1fArtist\x1f")),
+            "mDeviceState": 2, "mPosition": 1000
+        })).unwrap();
+        hub.project_media_info(42, source, &metadata).unwrap();
+        assert!(!hub.uses_reported_playback_state(), "a probe cannot reclassify the active session");
+        hub.project_media_info(41, source, &metadata).unwrap();
+        assert!(hub.uses_reported_playback_state());
+        let (probe, probe_frames) = mpsc::channel();
+        hub.register_control_route(42, source, probe, control_notification_sequence());
+        hub.mark_reverse_control_ready(42);
+        for (action, key) in [(MediaAction::Next, b"\x08key-next\x00\x01"), (MediaAction::Previous, b"\x08key-prev\x00\x01")] {
+            let result = hub.send_confirmed(action, Duration::ZERO).unwrap();
+            assert!(result.dispatched && !result.confirmed);
+            assert_eq!(frames.try_recv().unwrap().body, key);
+            assert!(frames.try_recv().is_err());
+        }
+        assert!(probe_frames.try_recv().is_err());
+        let outcome = hub.send_confirmed(MediaAction::Pause, Duration::ZERO).unwrap();
+        assert!(outcome.dispatched && !outcome.confirmed);
+        assert_eq!(frames.try_recv().unwrap().body, b"\x09key-pause\x00\x01");
+        assert!(!gate.is_paused());
+        assert!(!hub.observe_media_state(42, 41, true));
+        assert!(!gate.is_paused());
+        // A late, genuine transition still updates playback after the request timeout.
+        assert!(hub.observe_media_state(41, 41, true));
+        assert!(gate.is_paused());
+        for (action, paused) in [(MediaAction::Resume, false), (MediaAction::Pause, true)] {
+            let worker_hub = hub.clone();
+            let worker = thread::spawn(move || worker_hub.send_confirmed(action, Duration::from_secs(2)).unwrap());
+            let frame = frames.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(frame.command, NOTIFY);
+            assert_ne!(gate.is_paused(), paused, "queueing a command must not change output");
+            assert!(hub.observe_media_state(41, 41, paused));
+            assert!(worker.join().unwrap().confirmed);
+            assert_eq!(gate.is_paused(), paused);
+        }
+        let (replacement, _) = mpsc::channel();
+        let other = hub.activate(43, source, replacement, control_notification_sequence());
+        hub.project_media_info(43, source, br#"{"mSourceName":"Phone","mTitle":"Song","mArtist":"Artist","mAlbum":"","id":"unrelated"}"#).unwrap();
+        assert!(!hub.uses_reported_playback_state());
+        assert!(!hub.observe_media_state(43, 43, true));
+        assert!(!other.is_paused());
     }
 
     #[test]
@@ -4043,6 +4147,45 @@ mod tests {
             br#"{"mTitle":"Second Song","mArtist":"Artist","mAlbum":"Record","mDuration":167000}"#).unwrap();
         assert_eq!(fresh["track_transition"], "new");
         assert!(navigate.join().unwrap().confirmed);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_desktop_song_title_can_also_be_a_timed_line() {
+        use sha2::{Digest, Sha256};
+        let hub = ControlHub::new(Arc::new(AtomicU32::new(100)));
+        let source = Ipv4Addr::LOCALHOST.into();
+        let (outgoing, _incoming) = mpsc::channel();
+        hub.activate(41, source, outgoing, control_notification_sequence());
+        let project = |value: Value| hub.project_media_info(41, source,
+            &serde_json::to_vec(&value).unwrap()).unwrap();
+        let desktop = |title: &str, lyrics: &str| {
+            let id = hex::encode_upper(Sha256::digest(["Player", title, "Artist", "Record"].join("\u{1f}")));
+            serde_json::json!({"id":id, "mSourceName":"Player","mTitle":title,
+                "mArtist":"Artist","mAlbum":"Record","mPosition":300,"lyrics":lyrics})
+        };
+        let body = desktop("Night Walk", "[00:00]Intro\n[00:20]Night Walk");
+        let first = project(body.clone());
+        assert_eq!(first["raw_title"], "Night Walk");
+        assert_eq!(first["track_id"], body["id"]);
+        assert_eq!(first["display_title"], "Night Walk");
+        let update = project(serde_json::json!({"id":body["id"],"mPosition":20100}));
+        assert_eq!(update["display_title"], "Night Walk");
+        let before = project(desktop("Moving City", ""));
+        assert_eq!(before["display_title"], "Moving City");
+        let later = project(desktop("Moving City", "[ti:First][ti:Second]\n[00:00]Moving City"));
+        assert_eq!(later["display_title"], "Moving City");
+        assert_eq!(later["track_transition"], "same");
+        let corrected = project(desktop("Another caption", "[ti:Real song]\n[00:00]Another caption"));
+        assert_eq!(corrected["display_title"], "Real song");
+        let untitled = project(desktop("", ""));
+        assert!(untitled["display_title"].as_str().unwrap_or("").is_empty());
+        assert_eq!(untitled["track_transition"], "new");
+
+        // A similar-looking ID does not make a phone's scrolling lyric a title.
+        let mut phone = body;
+        phone["id"] = "A".repeat(64).into();
+        assert_eq!(project(phone)["display_title"], "");
     }
 
     #[test]

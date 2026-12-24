@@ -237,7 +237,13 @@ struct NativeLyricsReflowText: View {
         .transaction { $0.animation = nil; $0.disablesAnimations = true }
         .onPreferenceChange(Text.LayoutKey.self) { layouts in
             guard let native = layouts.first?.layout else { return }
-            accept(NativeGlyphLayout(native, width: coordinates.width, identity: identity), coordinates: coordinates)
+            // A row translation changes Text.LayoutKey's anchor even when the
+            // native glyph layout is identical. Cache one measurement per text.
+            if let cached = intrinsicGeometry.lastLayout,
+               cached.width == coordinates.width, cached.identity == currentIdentity,
+               target?.identity == currentIdentity, cached.layout == native { return }
+            intrinsicGeometry.lastLayout = (native, coordinates.width, currentIdentity)
+            accept(NativeGlyphLayout(native, width: coordinates.width, identity: currentIdentity), coordinates: coordinates)
         }
         .onChange(of: identity) { _, _ in
             if referenceFont.fontName != font.fontName ||
@@ -390,6 +396,7 @@ struct NativeLyricsReflowText: View {
 #endif
         intrinsicGeometry.pendingTopology = false
         if clearLayout {
+            intrinsicGeometry.lastLayout = nil
             if target?.identity != identity { target = nil }
             if intrinsicGeometry.identity == identity {
                 naturalIdentity = identity
@@ -567,7 +574,9 @@ struct NativeLyricsReflowText: View {
 
 /// Intrinsic width/topology are coordination data, not display state. Mutating
 /// them must not request another Text layout for every pixel of a resize.
+@available(macOS 15.0, *)
 @MainActor private final class NativeLyricIntrinsicGeometry {
+    var lastLayout: (layout: Text.Layout, width: CGFloat, identity: NativeLyricIdentity)?
     var size: CGSize?
     var identity: NativeLyricIdentity?
     var pendingTopology = false

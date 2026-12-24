@@ -36,6 +36,9 @@ struct PlaybackProgressView: View {
         return PlayerAppearance.color(mode: colorMode, hex: customHex)
     }
     var body: some View {
+        PlaybackClockView(model: model, active: visible) { _ in progressContent }
+    }
+    private var progressContent: some View {
         VStack(spacing: 2) {
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {

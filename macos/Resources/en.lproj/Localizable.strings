@@ -22,7 +22,7 @@
 "开源许可：AGPL-3.0-only" = "License: AGPL-3.0-only";
 "恢复默认" = "Reset to Default";
 "所选设备已断开" = "Selected device disconnected";
-"手机正在投送" = "Casting from your phone";
+"正在投送" = "Casting";
 "打开数据与卸载目录" = "Open Data and Uninstaller Folder";
 "打开日志" = "Open Logs";
 "接收" = "Receiver";
@@ -97,6 +97,8 @@
 "打开迷你播放器" = "Open Mini Player";
 "展开音量" = "Show Volume";
 "收起音量" = "Hide Volume";
+"播放源尚未确认操作" = "Waiting for confirmation from the player";
+"播放控制失败" = "Playback control failed";
 "手机尚未确认跳转" = "Phone has not confirmed the seek";
 "跳转失败，请重试" = "Seek failed; please try again";
 "点击或拖动跳转，松手后发送到手机" = "Click or drag to seek; release to send to your phone";
@@ -247,3 +249,14 @@
 "播放器布局" = "Player Layout";
 
 "两种模式的播放控制和进度显示分别保存。" = "Playback controls and progress visibility are saved separately for each mode.";
+
+/* Playback clock, output calibration and backgrounds. */
+"打开应用后自动接收" = "Start receiving when the app opens";
+"下次打开应用时生效。" = "Takes effect the next time you open the app.";
+"每个声音输出分别保存。切换设备后，先应用声音输出，再调整偏移。" = "Saved separately for each audio output. Apply the output selection before adjusting its offset.";
+"请输入 −500 到 500 之间的整数。" = "Enter a whole number from −500 to 500.";
+"播放器背景" = "Player Background";
+"背景模糊强度" = "Background Blur";
+"歌词背景" = "Lyrics Background";
+"封面模糊" = "Artwork Blur";
+"调整封面图片背景的模糊程度，不改变专辑封面。" = "Adjusts the blur of artwork backgrounds without changing the album cover.";

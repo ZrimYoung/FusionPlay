@@ -30,10 +30,12 @@ impl TrackMetadata {
 
     #[cfg(test)]
     fn apply(&mut self, event: &mut Value) {
-        self.apply_with_navigation(event, false);
+        self.apply_with_navigation(event, false, false);
     }
 
-    pub(super) fn apply_with_navigation(&mut self, event: &mut Value, navigation_restarted: bool) {
+    pub(super) fn apply_with_navigation(
+        &mut self, event: &mut Value, navigation_restarted: bool, desktop_song: bool,
+    ) {
         let packet_id = text(event, "track_id");
         let packet_source = text(event, "track_id_source");
         let explicit = (packet_source == "explicit" && !packet_id.is_empty()).then_some(packet_id);
@@ -165,8 +167,12 @@ impl TrackMetadata {
         });
         if conflicting_headers && !self.title_verified { self.title.clear(); }
         let candidate = header.or_else(|| composite.as_ref().map(|(name, _)| name.as_str()));
+        // A verified desktop ID incorporates its title. A chorus can repeat
+        // that exact title even when the LRC has no usable title header.
+        // Retain independent header corrections and the phone caption policy.
         let agrees_with_title = !raw_title.is_empty()
-            && (candidate.is_some_and(|title| equivalent(raw_title, title))
+            && ((desktop_song && candidate.is_none())
+                || candidate.is_some_and(|title| equivalent(raw_title, title))
                 || (self.title_verified && equivalent(raw_title, &self.title)));
         let caption = !agrees_with_title
             && (event["title_is_lyric"].as_bool().unwrap_or(false)
@@ -182,6 +188,9 @@ impl TrackMetadata {
             self.title = raw_title.to_owned();
         }
 
+        if desktop_song && !raw_title.is_empty() && equivalent(raw_title, &self.title) {
+            self.title_verified = true;
+        }
         if let Some((_, performer)) = composite.filter(|(song, _)| equivalent(song, &self.title)) {
             self.display_artist = Some(performer);
         } else if !conflicting_headers && self.display_artist.is_none() && (caption || artist.is_empty()) {

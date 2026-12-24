@@ -20,22 +20,41 @@ import Foundation
   UserDefaults.standard.setVolatileDomain(["appLanguage":"zh-Hans"], forName: UserDefaults.argumentDomain)
   precondition(L("同步微调") == "同步微调")
   let root = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("data")
+  var testedOutputID = ""
   do {
    let receiver = try Receiver(dataDirectory: root.path)
-   precondition(try receiver.syncAdjustment() == 0)
-   try receiver.setSyncAdjustment(millis: -25)
-   precondition(try receiver.syncAdjustment() == -25)
-   try receiver.setSyncAdjustment(millis: 35)
-   precondition(try receiver.syncAdjustment() == 35)
-   do { try receiver.setSyncAdjustment(millis: 201); fatalError("invalid offset accepted") }
-   catch {}
+   let initial = try receiver.outputSyncCalibration()
+   testedOutputID = initial.outputDeviceId
+   precondition(initial.adjustmentMs == 0)
+   if initial.outputDeviceId.isEmpty {
+    do { try receiver.setOutputSyncCalibration(expectedOutputDeviceId: "missing-output", millis: 25); fatalError("unavailable output accepted") }
+    catch {}
+    print("PASS: unavailable output is guarded; synthetic endpoint persistence is covered by Rust")
+   } else {
+    for value: Int32 in [-500, 500, -25, 35] {
+     try receiver.setOutputSyncCalibration(expectedOutputDeviceId: initial.outputDeviceId, millis: value)
+     let saved = try receiver.outputSyncCalibration()
+     precondition(saved.outputDeviceId == initial.outputDeviceId && saved.adjustmentMs == value)
+    }
+    for invalid: Int32 in [-501, 501] {
+     do { try receiver.setOutputSyncCalibration(expectedOutputDeviceId: initial.outputDeviceId, millis: invalid); fatalError("invalid offset accepted") }
+     catch {}
+    }
+    do { try receiver.setOutputSyncCalibration(expectedOutputDeviceId: "stale-output", millis: 10); fatalError("stale output accepted") }
+    catch {}
+   }
   }
   do {
    let restored = try Receiver(dataDirectory: root.path)
-   precondition(try restored.syncAdjustment() == 35)
-   try restored.setSyncAdjustment(millis: 0)
+   let current = try restored.outputSyncCalibration()
+   if !testedOutputID.isEmpty && current.outputDeviceId == testedOutputID {
+    precondition(current.adjustmentMs == 35)
+    try restored.setOutputSyncCalibration(expectedOutputDeviceId: current.outputDeviceId, millis: 0)
+    let reset = try restored.outputSyncCalibration()
+    precondition(reset.adjustmentMs == 0)
+   }
   }
-  print("PASS: runtime language switch, bridge defaults/range, persisted offset and reset")
+  print("PASS: runtime language switch, endpoint bridge guards/range, persisted offset and reset")
  }
 }
 SWIFT

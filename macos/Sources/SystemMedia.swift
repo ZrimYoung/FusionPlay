@@ -27,7 +27,7 @@ struct MediaPresentation: Equatable {
 #if os(iOS)
         title = labels.title.isEmpty ? String(localized: "手机投送") : labels.title
 #else
-        title = labels.title.isEmpty ? "手机投送" : labels.title
+        title = labels.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? L("正在投送") : labels.title
 #endif
         artist = labels.artist; album = labels.album; trackID = state.trackId
         artworkURL = state.artworkUrl

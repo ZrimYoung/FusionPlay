@@ -9,6 +9,7 @@ xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
   "$REPO/macos/Sources/LyricsTypography.swift" "$REPO/macos/Sources/LyricsStaggerMotion.swift" \
   "$REPO/macos/Sources/LyricsStaggerSettingsSection.swift" "$REPO/macos/Sources/MenuPanelAppearance.swift" \
   "$REPO/macos/Sources/SettingsDetailPanel.swift" "$REPO/macos/Sources/FontSettingsSection.swift" \
+  "$REPO/macos/Sources/PlayerBackdropPreferences.swift" \
   "$REPO/macos/Sources/AppearanceSettingsPage.swift" "$REPO/macos/Tests/AppearanceGroupingSmoke.swift" \
   -o "$PROJECT/build/appearance-grouping-smoke"
 CFFIXED_USER_HOME="$PROJECT/tmp/appearance-group-home" "$PROJECT/build/appearance-grouping-smoke"

@@ -78,9 +78,100 @@ import SwiftUI
         try await wait { views[0].preparedImageForCheck !== beforeSquare && views[1].preparedImageForCheck !== beforeWide }
         let aspectFillError = aspectFillRMSE(views[0].preparedImageForCheck!, views[1].preparedImageForCheck!)
         try require(aspectFillError < 8, "Non-square aspect-fill changed the point blur radius: RMSE=\(aspectFillError)")
+        try await checkStrengthAndMaterial()
         try require(NSApp.windows.allSatisfy { !$0.isVisible } && NSApp.activationPolicy() == .prohibited
                     && NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid(), "Check displayed or activated a window")
         print("PASS: one shared preparation for five blur surfaces; ambient112/cover512; progressive radii \(deviations); 120 resizes without filtering; loading retention/fade request/reduced motion; generation cancellation; non-square aspectFill RMSE=\(aspectFillError); no windows/input/screenshots")
+    }
+
+    @MainActor private static func checkStrengthAndMaterial() async throws {
+        func require(_ condition: Bool, _ message: String) throws {
+            if !condition { throw NSError(domain: "BackdropStrength", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: message]) }
+        }
+        func wait(_ predicate: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(30)
+            while !predicate() {
+                try require(Date() < deadline, "Strength variant timed out")
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        try require(PlayerBackdropPreferences.clampBlurStrength(-1) == 0
+            && PlayerBackdropPreferences.clampBlurStrength(101) == 100
+            && PlayerBackdropPreferences.defaultBlurStrength == 100
+            && PlayerLyricsBackgroundMode.resolve("unknown") == .artwork,
+            "New background preferences changed defaults or accepted invalid values")
+        let kinds: [CachedArtworkBlur.Kind] = [.ambient] + (0..<4).map { .cover(step: $0) }
+        let surfaces = kinds.map { _ in CachedArtworkBlur.ArtworkBlurView() }
+        defer { surfaces.forEach { $0.disconnect() } }
+        let source = image(red: 1, green: 1, blue: 1)
+        for (view, kind) in zip(surfaces, kinds) {
+            view.configure(artwork: source, kind: kind, loading: false, animated: false)
+        }
+        try await wait { surfaces.allSatisfy { $0.preparedImageForCheck != nil } }
+        let baseline = surfaces.map { $0.preparedImageForCheck! }
+        let completed = PlayerArtworkBlurCheck.tasksCompleted
+        let prepared = PlayerArtworkBlurCheck.preparationsStarted
+        for strength in stride(from: 5, through: 95, by: 5) {
+            for (view, kind) in zip(surfaces, kinds) {
+                view.configure(artwork: source, kind: kind, loading: false,
+                               animated: false, strengthPercent: strength)
+                try require(view.preparedImageForCheck != nil,
+                            "Changing strength cleared already displayed artwork")
+            }
+        }
+        try await wait { PlayerArtworkBlurCheck.tasksCompleted > completed }
+        try require(PlayerArtworkBlurCheck.tasksCompleted == completed + 1
+            && PlayerArtworkBlurCheck.preparationsStarted == prepared + 1,
+            "Slider updates queued obsolete Core Image preparations")
+        try require(surfaces.allSatisfy { $0.requestedStrengthForCheck == 95 },
+                    "Surfaces disagree on the latest requested strength")
+        let intermediate = surfaces.map { $0.preparedImageForCheck! }
+        for (view, kind) in zip(surfaces, kinds) {
+            view.configure(artwork: source, kind: kind, loading: false,
+                           animated: false, strengthPercent: 0)
+        }
+        try await wait { zip(surfaces, intermediate).allSatisfy { $0.preparedImageForCheck !== $1 } }
+        let sharp = surfaces.map { $0.preparedImageForCheck! }
+        try require(max(sharp[0].width, sharp[0].height) > 112
+            && deviation(sharp.last!) > deviation(baseline.last!) + 50,
+            "Zero strength retained a blurred or low-detail background")
+        let beforeRestore = PlayerArtworkBlurCheck.tasksStarted
+        for (view, kind) in zip(surfaces, kinds) {
+            view.configure(artwork: source, kind: kind, loading: false,
+                           animated: false, strengthPercent: 100)
+        }
+        try require(zip(surfaces, baseline).allSatisfy { $0.preparedImageForCheck === $1 }
+            && PlayerArtworkBlurCheck.tasksStarted == beforeRestore,
+            "Returning 100→0→100 failed to reuse the original prepared pixels")
+        let beforeCancelled = PlayerArtworkBlurCheck.preparationsStarted
+        for (view, kind) in zip(surfaces, kinds) {
+            view.configure(artwork: source, kind: kind, loading: false,
+                           animated: false, strengthPercent: 35)
+        }
+        for (view, kind) in zip(surfaces, kinds) {
+            view.configure(artwork: source, kind: kind, loading: false,
+                           animated: false, strengthPercent: 999)
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        try require(zip(surfaces, baseline).allSatisfy { $0.preparedImageForCheck === $1 }
+            && PlayerArtworkBlurCheck.preparationsStarted == beforeCancelled,
+            "A cancelled strength overwrote the restored 100% background")
+        let native = PlayerLyricsBackdrop.BackdropView(frame: NSRect(x: 0, y: 0, width: 420, height: 260))
+        native.update(reduceTransparency: false)
+        try require(native.materialForCheck.material == .hudWindow
+            && native.materialForCheck.blendingMode == .withinWindow
+            && native.materialForCheck.state == .active
+            && !native.materialForCheck.isHidden && !native.solidFallbackVisibleForCheck
+            && native.hitTest(NSPoint(x: 10, y: 10)) == nil && !native.acceptsFirstResponder,
+            "Lyric material lost native settings or intercepted input")
+        native.setFrameSize(NSSize(width: 620, height: 400))
+        try require(native.materialForCheck.frame == native.bounds,
+                    "Lyric material did not remain in its own resized role bounds")
+        native.update(reduceTransparency: true)
+        try require(native.materialForCheck.isHidden && native.solidFallbackVisibleForCheck,
+                    "Reduced transparency did not select a solid fallback")
+        print("PASS: 0–100 strength, original 100% cache restore, coalesced rapid slider preparation, cancelled strength isolation, sharp 0%, native lyric-only material/input/fallback")
     }
 
     private static func image(red: CGFloat, green: CGFloat, blue: CGFloat, width: Int = 1024, height: Int = 1024) -> NSImage {

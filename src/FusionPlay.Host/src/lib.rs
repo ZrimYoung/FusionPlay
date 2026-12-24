@@ -495,9 +495,9 @@ impl Receiver {
         let outcome = controller
             .send_confirmed(command.into(), Duration::from_millis(1500))
             .map_err(receiver_error)?;
-        // The SDK immediately gates local output after a dispatched pause. A
-        // remote confirmation is reported separately, never fabricated.
-        if outcome.dispatched || outcome.confirmed {
+        // A desktop source publishes its actual player state. Projecting
+        // dispatch as a pause here would diverge from its other receivers.
+        if (outcome.dispatched || outcome.confirmed) && !controller.uses_reported_playback_state() {
             match command {
                 PlaybackCommand::Pause => self.emit(serde_json::json!({
                     "event":"host_control_pause", "confirmed": outcome.confirmed
@@ -590,7 +590,7 @@ impl Receiver {
             });
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        apple_sync::apply(&self.data)?;
+        apple_sync::apply(&self.data, &settings)?;
         let mut identity = load_identity(&self.data)?;
         #[cfg(windows)]
         windows_calibration::apply(&self.data, &settings)?;
