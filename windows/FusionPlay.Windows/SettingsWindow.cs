@@ -48,7 +48,7 @@ internal sealed class SettingsWindow : Window
     private readonly Button save = new() { Name = "ApplyReceiver" }, applyOutput = new() { Name = "ApplyOutput" }, receiving = new() { Name = "ReceivingToggle" };
     private readonly TextBlock receiverStatus = new() { FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock outputStatus = new() { FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
-    private readonly InfoBar receiverError = ErrorBar("ReceiverError"), audioError = ErrorBar("AudioError"), playerError = ErrorBar("PlayerPreferenceError"), generalError = ErrorBar("GeneralPreferenceError"), aboutError = ErrorBar("AboutError");
+    private readonly InfoBar receiverError = ErrorBar("ReceiverError"), startupPreferenceError = ErrorBar("StartupPreferenceError"), audioError = ErrorBar("AudioError"), playerError = ErrorBar("PlayerPreferenceError"), generalError = ErrorBar("GeneralPreferenceError"), aboutError = ErrorBar("AboutError");
     private readonly TextBlock diagnostics = new() { Name = "ReceiverDiagnostics", TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, FontFamily = new FontFamily("Cascadia Mono"), FontSize = 12 };
     private readonly TextBlock artwork = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Slider offset = new() { Name = "CalibrationRange", Minimum = -500, Maximum = 500, StepFrequency = 1, TickFrequency = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -61,15 +61,25 @@ internal sealed class SettingsWindow : Window
         later = new() { Name = "CalibrationLater", Content = "+", Width = 34, Height = 34, Padding = new Thickness(0), FontSize = 22 },
         reset = new() { Name = "CalibrationReset", HorizontalAlignment = HorizontalAlignment.Right };
     private readonly TextBlock calibrationOutput = new() { FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
-    private readonly SelectorBar language = new() { Name = "InterfaceLanguage" }, progressColorMode = new() { Name = "ProgressColorMode" }, miniVisibility = new() { Name = "MiniControlsVisibility" }, lyricsDisplayMode = new() { Name = "LyricsDisplayMode" }, lyricsBackgroundMode = new() { Name = "LyricsBackgroundMode" };
+    private readonly SelectorBar language = new() { Name = "InterfaceLanguage" }, progressColorMode = new() { Name = "ProgressColorMode" }, miniVisibility = new() { Name = "MiniControlsVisibility" }, lyricsDisplayMode = new() { Name = "LyricsDisplayMode" }, lyricsBackgroundMode = new() { Name = "LyricsBackgroundMode" },
+        narrowPlayerLayout = new() { Name = "NarrowPlayerLayout" };
     private readonly SettingsChoiceCard transport = new("\uE768") { Name = "ShowTransport" }, progress = new("\uE9E9") { Name = "ShowProgress" }, pinButton = new("\uE718") { Name = "ShowPinButton" },
         settingsButton = new("\uE713") { Name = "ShowSettingsButton" }, fullScreenButton = new("\uE740") { Name = "ShowFullScreenButton" },
+        lyricsButton = new("\uE8BD") { Name = "ShowLyricsButton", MaxWidth = 260, HorizontalAlignment = HorizontalAlignment.Left },
+        autoStartReceiving = new("\uE7E8") { Name = "AutoStartReceiving", MaxWidth = 260, HorizontalAlignment = HorizontalAlignment.Left },
         correctLyricTitles = new("\uE8D2") { Name = "CorrectLyricTitles", MaxWidth = 260, HorizontalAlignment = HorizontalAlignment.Left },
+        wrapTrackMetadata = new("\uE8FD") { Name = "WrapTrackMetadata", MaxWidth = 260, HorizontalAlignment = HorizontalAlignment.Left },
         lyricsStagger = new("\uE8CB") { Name = "LyricsStaggerEnabled", MaxWidth = 260, HorizontalAlignment = HorizontalAlignment.Left },
-        narrowLyricsPaging = new("\uE8AB") { Name = "NarrowLyricsPaging", MaxWidth = 260, HorizontalAlignment = HorizontalAlignment.Left },
+        albumLyricsArtwork = new("\uEB9F") { Name = "AlbumLyricsArtwork" }, albumLyricsTrackInfo = new("\uE8FD") { Name = "AlbumLyricsTrackInfo" },
         taskbar = new("\uE737") { Name = "TaskbarEntry" }, tray = new("\uE73A") { Name = "TrayEntry" };
+    private Border coverControlsSurface = null!;
+    private StackPanel albumLyricsHeader = null!;
     private readonly Slider lyricsStaggerTiming = new() { Name = "LyricsStaggerMilliseconds", Minimum = 0, Maximum = 1000, StepFrequency = 10, Width = 180 },
-        lyricsFollowTiming = new() { Name = "LyricsFollowDurationMilliseconds", Minimum = 100, Maximum = 1500, StepFrequency = 10, Width = 180 };
+        lyricsFollowTiming = new() { Name = "LyricsFollowDurationMilliseconds", Minimum = 100, Maximum = 1500, StepFrequency = 10, Width = 180 },
+        lyricsTextScale = new() { Name = "LyricsTextScalePercent", Minimum = 75, Maximum = 200, StepFrequency = 5, Width = 180 };
+    private readonly Slider albumBlurStrength = new() { Name = "AlbumBlurStrength", Minimum = 0, Maximum = 100, StepFrequency = 1, Width = 180 };
+    private readonly TextBlock albumBlurValue = new() { Name = "AlbumBlurStrengthValue", MinWidth = 40, VerticalAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Right };
+    private bool draggingAlbumBlur;
     private readonly ToggleButton pinned = new() { Name = "Pinned", MinWidth = 94, Padding = new Thickness(12, 7, 12, 7) };
     private FontSettingsPanel fontSettings = null!;
     private readonly TextBlock fontSummary = new() { FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
@@ -142,6 +152,7 @@ internal sealed class SettingsWindow : Window
         model.Preferences.Changed += PreferencesChanged; L.Changed += Localize;
         AppWindow.Closing += (_, args) =>
         {
+            FinishAlbumBlurDrag();
             // Commit the native hex editor before flushing its latest valid color.
             if (progressColorEditor.Visibility == Visibility.Visible) progressColorMode.Focus(FocusState.Programmatic);
             if (!FlushProgressColor()) { args.Cancel = true; navigation.SelectedItem = navigation.MenuItems[2]; }
@@ -149,6 +160,7 @@ internal sealed class SettingsWindow : Window
         Closed += (_, _) =>
         {
             // Programmatic Close can bypass AppWindow.Closing during application exit.
+            FinishAlbumBlurDrag();
             FlushProgressColor();
             closed = true; ++calibrationRefreshVersion; ++deferredCommitVersion;
             progressColorSaveTimer.Stop(); progressColorSaveTimer.Tick -= ProgressColorSaveTick;
@@ -348,6 +360,10 @@ internal sealed class SettingsWindow : Window
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 }; actions.Children.Add(save); actions.Children.Add(receiving);
         page.Children.Add(actions); page.Children.Add(receiverStatus); page.Children.Add(receiverError);
         page.Children.Add(Text("应用后会重新连接，手机可能需要重新选择此设备。未应用的更改不会被“启动接收”使用。", "Applying reconnects the receiver; you may need to select it again on your phone. Starting the receiver uses the applied settings.", true));
+        ConfigureCard(autoStartReceiving, "打开应用时自动接收", "Start receiving on launch",
+            (p, value) => p with { AutoStartReceiving = value }, activationLabels: true);
+        page.Children.Add(Group("应用启动", "App startup", autoStartReceiving,
+            Text("下次启动 FusionPlay 时生效。", "Applies the next time FusionPlay starts.", true), startupPreferenceError));
         save.Click += async (_, _) => await ApplyReceiverAsync();
         receiving.Click += async (_, _) => await ToggleReceivingAsync();
         return page;
@@ -395,21 +411,43 @@ internal sealed class SettingsWindow : Window
     private StackPanel PlayerPage()
     {
         var page = Page("播放器", "Player", "设置即时生效并自动保存。", "Changes apply and save automatically.");
-        ConfigureCard(transport, "播放控制", "Playback controls", (p, value) => p with { ShowTransport = value });
-        ConfigureCard(progress, "进度与时间", "Progress & time", (p, value) => p with { ShowProgress = value });
+        AddSegment(narrowPlayerLayout, "cover", "封面模式", "Cover mode");
+        AddSegment(narrowPlayerLayout, "album", "专辑模式", "Album mode");
+        Label(() => AutomationProperties.SetName(narrowPlayerLayout, L.Text("窄窗布局", "Compact player layout")));
+        narrowPlayerLayout.SelectionChanged += (_, _) =>
+        {
+            if (!renderingPreferences && SegmentKey(narrowPlayerLayout) is string key && key != model.Preferences.Value.NarrowPlayerLayout)
+                UpdatePreferences(p => p with { NarrowPlayerLayout = key, CoverLyricsPane = "automatic", NarrowLyricsPaging = false });
+        };
+        AddSegment(miniVisibility, "hover", "鼠标移入显示", "Show on hover"); AddSegment(miniVisibility, "always", "始终显示", "Always show");
+        Label(() => AutomationProperties.SetName(miniVisibility, L.Text("封面控件显隐", "Cover controls visibility")));
+        miniVisibility.SelectionChanged += (_, _) => { if (!renderingPreferences && SegmentKey(miniVisibility) is string key) UpdatePreferences(p => p with { AlwaysShowControls = key == "always" }); };
+        var miniLabel = new StackPanel { Spacing = 4 }; miniLabel.Children.Add(Text("控件显隐", "Controls visibility")); miniLabel.Children.Add(Text("歌曲信息、进度和已开启的控件", "Track info, progress, and enabled controls", true));
+        coverControlsSurface = Surface(Row(miniLabel, miniVisibility));
+        ConfigureCard(albumLyricsArtwork, "小封面", "Small cover", (p, value) => p with { AlbumLyricsArtwork = value });
+        ConfigureCard(albumLyricsTrackInfo, "歌曲信息", "Track information", (p, value) => p with { AlbumLyricsTrackInfo = value });
+        albumLyricsHeader = Group("专辑模式歌词页", "Album lyrics page", Cards(albumLyricsArtwork, albumLyricsTrackInfo));
+        page.Children.Add(Group("窄窗布局", "Compact player layout", Surface(narrowPlayerLayout), coverControlsSurface,
+            Text("有歌词时，封面模式可拖动底边收展歌词，收起后左右翻页。专辑模式有独立的播放页和歌词页。",
+                "With lyrics available, drag the bottom edge in Cover mode to show or fold the lyrics and swipe between pages when folded. Album mode has separate player and lyrics pages.", true)));
+        page.Children.Add(albumLyricsHeader);
+        ConfigureCard(transport, "播放控制", "Playback controls", (p, value) => p.NarrowPlayerLayout == "album"
+            ? p with { AlbumShowTransport = value } : p with { CoverShowTransport = value });
+        ConfigureCard(progress, "进度与时间", "Progress & time", (p, value) => p.NarrowPlayerLayout == "album"
+            ? p with { AlbumShowProgress = value } : p with { CoverShowProgress = value });
         ConfigureCard(pinButton, "置顶按钮", "Pin button", (p, value) => p with { ShowPinButton = value });
         AddSegment(lyricsDisplayMode, "automatic", "自动", "Automatic");
-        AddSegment(lyricsDisplayMode, "always", "始终开启", "Always on");
         AddSegment(lyricsDisplayMode, "never", "始终关闭", "Always off");
         Label(() => AutomationProperties.SetName(lyricsDisplayMode, L.Text("显示歌词", "Show lyrics")));
         lyricsDisplayMode.SelectionChanged += (_, _) =>
         {
-            if (!renderingPreferences && SegmentKey(lyricsDisplayMode) is string key)
+            if (!renderingPreferences && SegmentKey(lyricsDisplayMode) is string key && key != model.Preferences.Value.LyricsDisplayMode)
                 UpdatePreferences(p => p with { LyricsDisplayMode = key });
         };
         var lyricsLabel = new StackPanel { Spacing = 4 };
         lyricsLabel.Children.Add(Text("显示歌词", "Show lyrics"));
-        lyricsLabel.Children.Add(Text("自动模式在收到有效歌词后显示。", "Automatic shows lyrics when they are available.", true));
+        lyricsLabel.Children.Add(Text("自动仅在有歌词时提供歌词入口。始终关闭会在所有布局中隐藏歌词和入口。",
+            "Automatic makes lyrics available when provided. Always off hides lyrics and their controls in every layout.", true));
         AddSegment(lyricsBackgroundMode, "album", "专辑模糊", "Album blur");
         AddSegment(lyricsBackgroundMode, "acrylic", "亚克力", "Acrylic");
         Label(() => AutomationProperties.SetName(lyricsBackgroundMode, L.Text("歌词背景", "Lyrics background")));
@@ -424,6 +462,12 @@ internal sealed class SettingsWindow : Window
         var lyricsRows = new StackPanel { Spacing = 16 };
         lyricsRows.Children.Add(Row(lyricsLabel, lyricsDisplayMode));
         lyricsRows.Children.Add(Row(backgroundLabel, lyricsBackgroundMode));
+        Label(() => AutomationProperties.SetName(lyricsTextScale, L.Text("歌词字号百分比", "Lyrics text size percentage")));
+        lyricsTextScale.ValueChanged += (_, args) =>
+        {
+            if (!renderingPreferences) UpdatePreferences(p => p with { LyricsTextScalePercent = (int)args.NewValue });
+        };
+        lyricsRows.Children.Add(Row(Text("歌词字号（%）", "Lyrics text size (%)"), lyricsTextScale));
         var lyricsSurface = Surface(lyricsRows);
         AddSegment(progressColorMode, "system", "跟随系统", "System"); AddSegment(progressColorMode, "white", "始终白色", "Always white"); AddSegment(progressColorMode, "custom", "自定义", "Custom");
         Label(() =>
@@ -456,8 +500,8 @@ internal sealed class SettingsWindow : Window
             // Save the newest color at most every 300 ms during continuous dragging.
             if (!progressColorSaveTimer.IsRunning) progressColorSaveTimer.Start();
         };
-        var display = Group("播放显示", "Player display", Cards(transport, progress, pinButton), lyricsSurface, progressColorSurface,
-            Text("播放控制与进度设置适用于大小播放器；进度条支持点击跳转。", "Playback controls and progress settings apply to both layouts. Click the progress bar to seek.", true));
+        var display = Group("播放显示", "Player display", Cards(transport, progress, pinButton), lyricsSurface, AlbumBlurSurface(), progressColorSurface,
+            Text("封面模式和专辑模式分别保存播放控制和进度设置。拖动进度条可预览位置，松手跳转。", "Cover and Album modes save playback controls and progress settings separately. Drag the progress bar to preview and release to seek.", true));
         page.Children.Add(display);
         ConfigureCard(lyricsStagger, "逐行错峰", "Stagger lyric lines", (p, value) => p with { LyricsStaggerEnabled = value }, activationLabels: true);
         const string staggerTimingLabel = "错峰跨度（毫秒）", followTimingLabel = "跟随时长（毫秒）";
@@ -479,21 +523,17 @@ internal sealed class SettingsWindow : Window
         lyricTiming.Children.Add(Row(Text(followTimingLabel, "Follow duration (ms)"), lyricsFollowTiming));
         page.Children.Add(Group("歌词动效", "Lyrics motion", lyricsStagger, Surface(lyricTiming)));
         ConfigureCard(correctLyricTitles, "修正歌词标题", "Correct lyric titles", (p, value) => p with { CorrectLyricTitles = value }, activationLabels: true);
+        ConfigureCard(wrapTrackMetadata, "允许曲目信息换行", "Wrap track information", (p, value) => p with { WrapTrackMetadata = value }, activationLabels: true);
         var titleCorrectionDescription = Text("仅在手机歌词提供可信歌名信息时修正播放器、托盘和系统媒体中的显示。不会改动原始曲目或播放控制；无法核实时保留原样。", "Corrects the player, tray, and system media display only when the phone's lyrics provide verifiable track information. Original track data and playback controls stay intact; unverified titles are kept.", true);
         titleCorrectionDescription.Name = "TitleCorrectionDescription";
-        page.Children.Add(Group("曲目信息", "Track information", Cards(correctLyricTitles), titleCorrectionDescription));
+        page.Children.Add(Group("曲目信息", "Track information", Cards(correctLyricTitles, wrapTrackMetadata), titleCorrectionDescription));
         ConfigureCard(settingsButton, "设置按钮", "Settings button", (p, value) => p with { ShowSettingsButton = value });
         ConfigureCard(fullScreenButton, "全屏按钮", "Full screen button", (p, value) => p with { ShowFullScreenButton = value });
-        var buttonDescription = Text("设置按钮仅在展开播放器显示；全屏按钮适用于大小播放器。隐藏后仍可用 Ctrl+, 打开设置、F11 切换全屏。", "The settings button appears only in the expanded player; the full screen button appears in both layouts. Ctrl+, still opens Settings and F11 toggles full screen when the buttons are hidden.", true);
+        ConfigureCard(lyricsButton, "歌词快捷按钮", "Lyrics shortcut button", (p, value) => p with { ShowLyricsButton = value });
+        var buttonDescription = Text("设置按钮仅在展开播放器显示。隐藏按钮后，可用 Ctrl+, 打开设置、F11 切换全屏、Ctrl+Shift+L 切换歌词。", "The settings button appears in the expanded player. With the buttons hidden, Ctrl+, opens Settings, F11 toggles full screen, and Ctrl+Shift+L toggles lyrics.", true);
         buttonDescription.Name = "WindowButtonsDescription";
-        var windowButtons = Group("窗口按钮", "Window buttons", Cards(settingsButton, fullScreenButton), buttonDescription); windowButtons.Name = "WindowButtons";
+        var windowButtons = Group("窗口按钮", "Window buttons", Cards(settingsButton, fullScreenButton), lyricsButton, buttonDescription); windowButtons.Name = "WindowButtons";
         page.Children.Add(windowButtons);
-        AddSegment(miniVisibility, "hover", "鼠标移入显示", "Show on hover"); AddSegment(miniVisibility, "always", "始终显示", "Always show");
-        Label(() => AutomationProperties.SetName(miniVisibility, L.Text("迷你窗口控件显隐", "Mini player controls visibility")));
-        miniVisibility.SelectionChanged += (_, _) => { if (!renderingPreferences && SegmentKey(miniVisibility) is string key) UpdatePreferences(p => p with { AlwaysShowControls = key == "always" }); };
-        var miniLabel = new StackPanel { Spacing = 4 }; miniLabel.Children.Add(Text("控件显隐", "Controls visibility")); miniLabel.Children.Add(Text("歌曲信息、进度和已开启的控件", "Track info, progress, and enabled controls", true));
-        ConfigureCard(narrowLyricsPaging, "播放与歌词左右翻页", "Swipe between player and lyrics", (p, value) => p with { NarrowLyricsPaging = value }, activationLabels: true);
-        page.Children.Add(Group("迷你窗口", "Mini player", Surface(Row(miniLabel, miniVisibility)), narrowLyricsPaging));
         RoutedEventHandler pinChanged = (_, _) =>
         {
             if (renderingPreferences) return;
@@ -504,6 +544,37 @@ internal sealed class SettingsWindow : Window
         Label(() => AutomationProperties.SetName(pinned, L.Text("窗口置顶", "Keep window on top")));
         page.Children.Add(Group("窗口行为", "Window behavior", Surface(Row(Text("窗口置顶", "Keep on top"), pinned)))); page.Children.Add(playerError);
         return page;
+    }
+    private Border AlbumBlurSurface()
+    {
+        var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        controls.Children.Add(albumBlurStrength);
+        controls.Children.Add(albumBlurValue);
+        Label(() => AutomationProperties.SetName(albumBlurStrength, L.Text("专辑背景模糊强度", "Album background blur strength")));
+        albumBlurStrength.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, args) =>
+        {
+            if (args.GetCurrentPoint(albumBlurStrength).Properties.IsLeftButtonPressed) draggingAlbumBlur = true;
+        }), true);
+        foreach (var ending in new[] { UIElement.PointerReleasedEvent, UIElement.PointerCanceledEvent, UIElement.PointerCaptureLostEvent })
+            albumBlurStrength.AddHandler(ending, new PointerEventHandler((_, _) => FinishAlbumBlurDrag()), true);
+        albumBlurStrength.ValueChanged += (_, args) =>
+        {
+            albumBlurValue.Text = $"{args.NewValue:0}%";
+            if (!renderingPreferences && !draggingAlbumBlur) SaveAlbumBlur();
+        };
+        return Surface(Row(Text("专辑背景模糊", "Album background blur"), controls));
+    }
+    private void FinishAlbumBlurDrag()
+    {
+        if (!draggingAlbumBlur) return;
+        draggingAlbumBlur = false;
+        SaveAlbumBlur();
+    }
+    private void SaveAlbumBlur()
+    {
+        int strength = (int)Math.Round(albumBlurStrength.Value);
+        if (!closed && strength != model.Preferences.Value.AlbumBlurStrength)
+            UpdatePreferences(p => p with { AlbumBlurStrength = strength });
     }
     private StackPanel GeneralPage()
     {
@@ -619,7 +690,7 @@ internal sealed class SettingsWindow : Window
         {
             preferenceMessage = "";
             var requested = update(model.Preferences.Value);
-            if (!requested.ShowProgress && pendingProgressColor != null)
+            if (!requested.ShowPlayerProgress && pendingProgressColor != null)
             {
                 if (!FlushProgressColor()) return false;
                 requested = update(model.Preferences.Value);
@@ -628,7 +699,7 @@ internal sealed class SettingsWindow : Window
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {
-            saved = false; preferenceMessage = L.Text("界面设置保存失败，请检查程序旁的数据目录是否可写。", "Appearance settings could not be saved. Check that the data folder beside the application is writable."); RenderPreferences();
+            saved = false; preferenceMessage = L.Text("设置保存失败，请检查程序旁的数据目录是否可写。", "Settings could not be saved. Check that the data folder beside the application is writable."); RenderPreferences();
         }
         Render(); return saved;
     }
@@ -644,18 +715,28 @@ internal sealed class SettingsWindow : Window
             SelectSegment(language, preferences.Language); SelectSegment(progressColorMode, preferences.ProgressColorMode); SelectSegment(miniVisibility, preferences.AlwaysShowControls ? "always" : "hover");
             SelectSegment(lyricsDisplayMode, preferences.LyricsDisplayMode);
             SelectSegment(lyricsBackgroundMode, preferences.LyricsBackgroundMode);
+            if (!draggingAlbumBlur) albumBlurStrength.Value = preferences.AlbumBlurStrength;
+            SelectSegment(narrowPlayerLayout, preferences.NarrowPlayerLayout);
+            bool albumMode = preferences.NarrowPlayerLayout == "album";
+            coverControlsSurface.Visibility = albumMode ? Visibility.Collapsed : Visibility.Visible;
+            albumLyricsHeader.Visibility = albumMode ? Visibility.Visible : Visibility.Collapsed;
+            albumLyricsArtwork.IsChecked = preferences.AlbumLyricsArtwork;
+            albumLyricsTrackInfo.IsChecked = preferences.AlbumLyricsTrackInfo;
+            lyricsTextScale.Value = preferences.LyricsTextScalePercent;
             lyricsStagger.IsChecked = preferences.LyricsStaggerEnabled;
             lyricsStaggerTiming.IsEnabled = preferences.LyricsStaggerEnabled;
             lyricsStaggerTiming.Value = preferences.LyricsStaggerMilliseconds;
             lyricsFollowTiming.Value = preferences.LyricsFollowDurationMilliseconds;
-            narrowLyricsPaging.IsChecked = preferences.NarrowLyricsPaging;
-            transport.IsChecked = preferences.ShowTransport; progress.IsChecked = preferences.ShowProgress; pinButton.IsChecked = preferences.ShowPinButton;
+            transport.IsChecked = preferences.ShowPlayerTransport; progress.IsChecked = preferences.ShowPlayerProgress; pinButton.IsChecked = preferences.ShowPinButton;
             settingsButton.IsChecked = preferences.ShowSettingsButton; fullScreenButton.IsChecked = preferences.ShowFullScreenButton;
+            lyricsButton.IsChecked = preferences.ShowLyricsButton;
+            autoStartReceiving.IsChecked = preferences.AutoStartReceiving;
             correctLyricTitles.IsChecked = preferences.CorrectLyricTitles;
+            wrapTrackMetadata.IsChecked = preferences.WrapTrackMetadata;
             pinned.IsChecked = preferences.Pinned; pinned.Content = L.Text(preferences.Pinned ? "已置顶" : "未置顶", preferences.Pinned ? "Pinned" : "Not pinned");
             taskbar.IsChecked = preferences.ShowTaskbarIcon; tray.IsChecked = preferences.ShowTrayIcon;
-            progressColorSurface.Visibility = preferences.ShowProgress ? Visibility.Visible : Visibility.Collapsed;
-            progressColorMode.IsEnabled = progressColor.IsEnabled = preferences.ShowProgress;
+            progressColorSurface.Visibility = preferences.ShowPlayerProgress ? Visibility.Visible : Visibility.Collapsed;
+            progressColorMode.IsEnabled = progressColor.IsEnabled = preferences.ShowPlayerProgress;
             progressColorEditor.Visibility = preferences.ProgressColorMode == "custom" ? Visibility.Visible : Visibility.Collapsed;
             string hex = pendingProgressColor ?? preferences.ProgressCustomColor;
             progressColor.Color = ParseProgressColor(hex); progressColorPreview.Color = ParseProgressColor(hex); progressColorValue.Text = hex;
@@ -713,7 +794,8 @@ internal sealed class SettingsWindow : Window
         var state = model.State;
         diagnostics.Text = $"{L.Text("状态")}    {L.Text(state.PhaseLabel)}\n{L.Text("输出设备")}    {(state.Output.Length > 0 ? state.Output : L.Text("尚未输出"))}\n{L.Text("音频缓冲")}    {state.QueueMs:F1} ms\n{L.Text("设备输出延迟")}    {state.OutputLatencyMs:F1} ms\n{L.Text("调度误差")}    {state.ScheduleErrorMs:F1} ms\n{L.Text("欠载 / 丢帧")} {state.Underruns} / {state.DroppedFrames}\n{L.Text("重新同步")}    {state.Resyncs}\n\n{L.Text("调度误差不代表实际声学同步偏差。")}";
         artwork.Text = L.Text("专辑封面", "Artwork") + ": " + L.Text(model.ArtworkStatus);
-        ShowError(receiverError, receiverMessage.Length > 0 ? receiverMessage : !outputRetryRequired ? L.Text(model.Error) : ""); ShowError(audioError, audioMessage); ShowError(playerError, preferenceMessage); ShowError(generalError, preferenceMessage); ShowError(aboutError, aboutMessage);
+        ShowError(receiverError, receiverMessage.Length > 0 ? receiverMessage : !outputRetryRequired ? L.Text(model.Error) : ""); ShowError(startupPreferenceError, preferenceMessage);
+        ShowError(audioError, audioMessage); ShowError(playerError, preferenceMessage); ShowError(generalError, preferenceMessage); ShowError(aboutError, aboutMessage);
     }
     private async Task RefreshCalibrationAsync(bool force = false)
     {

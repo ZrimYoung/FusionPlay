@@ -33,11 +33,16 @@ public sealed class LyricsRowPresenter : Button
     private LyricsRowItem? item;
     private GlyphPlane? plane, sparePlane, outgoingPlane;
     private ContainerVisual? planesVisual;
+    private InsetClip? resizeClip;
+    private float resizeBottomInset;
     private LyricsGlyphReflow? glyphReflow;
     private DispatcherQueueTimer? wrapTimer;
     private long wrapDeadline, wrapTransitionsStarted, glyphReflowTransitionsStarted;
     private string glyphReflowStatus = "no_wrap";
     private const int WrapDurationMs = 180;
+    private const int LiveGlyphIntervalMs = 144;
+    private const double LiveGlyphWidthStep = 16;
+    private const int MaximumLiveGlyphSourceLength = 96;
     private CanvasRenderTarget? glyphs => plane?.Glyphs;
     private CompositionDrawingSurface? surface => plane?.Surface;
     private SpriteVisual? sprite => plane?.Sprite;
@@ -50,7 +55,7 @@ public sealed class LyricsRowPresenter : Button
     private double displayedOpacity = double.NaN;
     private Typography? typography;
     private long glyphRasterizations, surfaceCreations, edgeUpdates;
-    private long resizeUploadDeadline;
+    private long resizeUploadDeadline, nextLiveGlyphUpload;
     private bool urgentGlyphs = true;
     private sealed class GlyphPlane
     {
@@ -63,11 +68,11 @@ public sealed class LyricsRowPresenter : Button
         internal SpriteVisual? Sprite;
         internal readonly List<CompositionColorGradientStop> MaskStops = [];
         internal int PixelWidth, PixelHeight;
-        internal double Width, Height, Dpi, ContentHeight;
+        internal double Width, Height, Dpi, ContentHeight, ProbedWidth;
         internal ulong OriginalBreaks, TranslationBreaks;
         internal LyricsGlyphReflow.LayoutSection[] Layouts = [];
     }
-    private sealed record Typography(string Family, ushort Weight, ushort TranslationWeight, double Size, double Scale, bool Enhanced, bool Contrast, bool Compact, string Language);
+    private sealed record Typography(string Family, ushort Weight, ushort TranslationWeight, double Size, double LyricsScale, double Scale, bool Enhanced, bool Contrast, bool Compact, string Language);
     internal LyricsRowItem? Item => item;
     internal bool UsesCompositionSurface => (glyphReflow != null || sprite?.IsVisible == true) && measurement.Opacity == 0;
     internal long GlyphRasterizations => glyphRasterizations;
@@ -80,8 +85,16 @@ public sealed class LyricsRowPresenter : Button
     internal bool WrapTransitionActive => outgoingPlane != null;
     internal int WrapTransitionDurationMs => glyphReflow?.DurationMilliseconds ?? WrapDurationMs;
     internal int CachedPlaneCount => (plane == null ? 0 : 1) + (sparePlane == null ? 0 : 1) + (outgoingPlane == null ? 0 : 1);
-    internal bool GlyphUploadReady => urgentGlyphs || (outgoingPlane == null || glyphReflow != null || item?.Owner.MotionEnabled != true)
-        && (surface == null || resizeUploadDeadline == 0 || Stopwatch.GetTimestamp() >= resizeUploadDeadline);
+    internal bool GlyphUploadReady
+    {
+        get
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (item?.Owner.InteractiveResize == true && surface != null && now < nextLiveGlyphUpload) return false;
+            return urgentGlyphs || (outgoingPlane == null || glyphReflow != null || item?.Owner.MotionEnabled != true)
+                && (surface == null || resizeUploadDeadline == 0 || now >= resizeUploadDeadline);
+        }
+    }
     internal Rect GlyphBounds => new(content.Padding.Left - (item?.Owner.Bleed ?? 0), content.Padding.Top - (item?.Owner.Bleed ?? 0), sourceWidth, sourceHeight);
 
     public LyricsRowPresenter()
@@ -97,7 +110,9 @@ public sealed class LyricsRowPresenter : Button
         {
             if (args.NewSize.Width != args.PreviousSize.Width || args.NewSize.Height != args.PreviousSize.Height)
                 InvalidateGlyphs(widthResize: args.NewSize.Width != args.PreviousSize.Width || resizeUploadDeadline != 0 && !urgentGlyphs);
-            UpdateEdge();
+            if (item?.Owner.InteractiveResize != true) UpdateEdge();
+            else if (resizeClip != null && args.NewSize.Height != args.PreviousSize.Height)
+                RefreshResizeClip();
         };
         Click += (_, _) => { if (item is { } current) current.Owner.RequestSeek(current); };
     }
@@ -127,13 +142,15 @@ public sealed class LyricsRowPresenter : Button
         SetOpacity(LyricsViewport.LineOpacity(owner.Timed, current.Index, owner.ActiveIndex, owner.HighContrast), owner.MotionEnabled && owner.PresentationLoaded);
         if (style)
         {
-            var next = new Typography(owner.LyricFont.Source, owner.BodyWeight.Weight, owner.TranslationWeight.Weight, owner.BodySize, owner.TextScale, owner.EnhancedText, owner.HighContrast, owner.Compact, L.Language);
+            var next = new Typography(owner.LyricFont.Source, owner.BodyWeight.Weight, owner.TranslationWeight.Weight, owner.BodySize,
+                owner.LyricsFontScale, owner.TextScale, owner.EnhancedText, owner.HighContrast, owner.Compact, L.Language);
             if (next != typography)
             {
                 bool widthOnly = typography != null && next.Size != typography.Size && next == (typography with { Size = next.Size });
                 typography = next;
                 bool interval = current.Line.Text.Length == 0;
-                original.FontSize = interval ? Math.Clamp(next.Size * .65, 14, 20) : next.Size; translation.FontSize = owner.Compact ? Math.Max(12, next.Size * .56) : next.Size * .6;
+                original.FontSize = (interval ? Math.Clamp(next.Size * .65, 14, 20) : next.Size) * next.LyricsScale;
+                translation.FontSize = (owner.Compact ? Math.Max(12, next.Size * .56) : next.Size * .6) * next.LyricsScale;
                 original.FontFamily = translation.FontFamily = owner.LyricFont; original.FontWeight = interval ? Microsoft.UI.Text.FontWeights.Normal : owner.BodyWeight; translation.FontWeight = owner.TranslationWeight;
                 original.Language = translation.Language = L.Language == "en" ? "en-US" : "zh-CN";
                 content.Padding = new Thickness(owner.Bleed + 3, owner.Compact ? 3 : 5, owner.Bleed + 3, owner.Compact ? 3 : 5);
@@ -187,15 +204,20 @@ public sealed class LyricsRowPresenter : Button
     internal void UpdateEdge()
     {
         if (!attached || item is not { } current || !current.Owner.PresentationLoaded) { actuallyVisible = false; FinishWrap(queueDraw: false); return; }
+        var owner = current.Owner;
         try
         {
-            var owner = current.Owner;
+            // Keep the same renderer for rows that appear while resizing. An
+            // uncached row is published by the bounded glyph queue once visible.
+            if (owner.InteractiveResize && surface == null && !owner.HighContrast && !faulted) measurement.Opacity = 0;
             double y = TransformToVisual(owner).TransformPoint(new Point()).Y;
+            double followOffset = owner.FollowRowOffset(this, current.Index, y + ActualHeight * .5);
+            y += followOffset;
             actuallyVisible = LyricsViewport.IntersectsViewport(y, ActualHeight, owner.ViewportHeight, owner.Bleed);
             if (!actuallyVisible) { FinishWrap(queueDraw: false); if (sprite != null) sprite.IsVisible = false; return; }
             if (!owner.MotionEnabled) FinishWrap(queueDraw: false);
             double radius = LyricsViewport.EdgeBlur(y + ActualHeight * .5, owner.ViewportHeight, owner.Compact, owner.EffectsEnabled);
-            double top = measurement.TransformToVisual(owner).TransformPoint(new Point()).Y - owner.Bleed;
+            double top = measurement.TransformToVisual(owner).TransformPoint(new Point()).Y - owner.Bleed + followOffset;
             bool changed = double.IsNaN(appliedEdgeRadius) || Math.Abs(radius - appliedEdgeRadius) > .05 || Math.Abs(top - appliedSurfaceTop) > .5 || appliedViewportHeight != owner.ViewportHeight;
             edgeRadius = radius; surfaceTop = top; viewportHeight = owner.ViewportHeight;
             if (glyphReflow != null && (WindowSizing.ScreenReaderActive || !CanShowClusterMotion(owner, sourceHeight: plane?.ContentHeight ?? 0)))
@@ -203,7 +225,11 @@ public sealed class LyricsRowPresenter : Button
             if (owner.HighContrast || faulted) { NativeFallback(); return; }
             if (surface != null && changed) UpdateEffectProperties();
             if (glyphsDirty || surface == null) QueueDraw();
-            if (surface != null) ShowSurface();
+            if (surface != null)
+            {
+                UpdateResizeClip(owner.InteractiveResize);
+                ShowSurface();
+            }
         }
         catch (Exception error) when (error is COMException or ArgumentException or ObjectDisposedException) { faulted = true; NativeFallback(); }
     }
@@ -221,14 +247,19 @@ public sealed class LyricsRowPresenter : Button
     }
     private void QueueDraw()
     {
-        if (!attached || queued || drawing || faulted || !actuallyVisible || item?.Owner.PresentationLoaded != true || item.Owner.HighContrast) return;
+        if (!attached || queued || drawing || faulted || !actuallyVisible || item?.Owner.PresentationLoaded != true
+            || item.Owner.HighContrast || item.Owner.InteractiveResize && !NeedsLiveGlyphProbe()) return;
         queued = true; item.Owner.QueueGlyphDraw(this);
     }
+    private bool NeedsLiveGlyphProbe()
+        => urgentGlyphs || plane == null || Math.Abs(plane.ProbedWidth - measurement.ActualWidth) >= LiveGlyphWidthStep
+            || Math.Abs(plane.ContentHeight - measurement.ActualHeight) > .5;
+
     internal void CancelQueuedDraw() => queued = false;
     internal void RenderPendingGlyphs()
     {
         queued = false;
-        if (!attached || item?.Owner.PresentationLoaded != true) return;
+        if (!attached || item?.Owner.PresentationLoaded != true || item.Owner.InteractiveResize && !NeedsLiveGlyphProbe()) return;
         drawing = true;
         try
         {
@@ -236,6 +267,49 @@ public sealed class LyricsRowPresenter : Button
             DrawGlyphs();
         }
         finally { drawing = false; }
+    }
+    internal void BeginInteractiveResize()
+    {
+        nextLiveGlyphUpload = 0;
+        FinishWrap(queueDraw: false);
+        RefreshResizeClip();
+    }
+    private void RefreshResizeClip()
+    {
+        try { UpdateResizeClip(resizing: true); }
+        catch (Exception error) when (error is COMException or ObjectDisposedException) { faulted = true; NativeFallback(); }
+    }
+    private void UpdateResizeClip(bool resizing)
+    {
+        if (planesVisual == null || item is not { } row) return;
+        bool active = resizing || resizeClip != null && (glyphsDirty || outgoingPlane != null);
+        if (!active)
+        {
+            if (resizeClip == null) return;
+            planesVisual.Clip = null;
+            resizeClip.Dispose(); resizeClip = null;
+            return;
+        }
+
+        // The clip runs after the blur. Include the existing transparent halo
+        // around the text box so its feather doesn't end at a hard edge.
+        float bleed = (float)row.Owner.Bleed;
+        double paintedHeight = Math.Max(plane?.ContentHeight ?? 0, outgoingPlane?.ContentHeight ?? 0);
+        // During rewrap an older layout can still be taller than the row. Let
+        // its lower halo extend into the gap, stopping before the next row.
+        float bottomInset = paintedHeight > overlay.ActualHeight + .5
+            ? -(float)Math.Min(bleed, content.Padding.Bottom + Margin.Bottom * .5) : -bleed;
+        if (resizeClip == null)
+        {
+            resizeClip = planesVisual.Compositor.CreateInsetClip(-bleed, -bleed, -bleed, bottomInset);
+            planesVisual.Clip = resizeClip;
+            resizeBottomInset = bottomInset;
+        }
+        else if (resizeBottomInset != bottomInset)
+        {
+            resizeClip.BottomInset = bottomInset;
+            resizeBottomInset = bottomInset;
+        }
     }
     private void NativeFallback()
     {
@@ -278,11 +352,25 @@ public sealed class LyricsRowPresenter : Button
             var originalOrigin = new Vector2((float)bleed);
             var translationOrigin = new Vector2((float)bleed, (float)(bleed + original.ActualHeight + measurement.Spacing));
             ulong firstBreaks = LineBreaks(first), secondBreaks = second == null ? 0 : LineBreaks(second);
-            // A stable glyph plane remains on screen until the replacement upload
-            // is complete. Only real line-break/height changes crossfade; small
-            // width samples retain the existing 40 ms coalescing deadline.
-            bool animateWrap = !urgentGlyphs && plane != null && plane.Dpi == dpi && owner.MotionEnabled && !WindowSizing.ScreenReaderActive
-                && (glyphReflow != null || plane.OriginalBreaks != firstBreaks || plane.TranslationBreaks != secondBreaks || Math.Abs(plane.ContentHeight - height) > .5);
+            bool sameScale = plane != null && plane.Dpi == dpi;
+            bool layoutChanged = !sameScale || plane!.OriginalBreaks != firstBreaks || plane.TranslationBreaks != secondBreaks
+                || Math.Abs(plane.ContentHeight - height) > .5;
+            if (owner.InteractiveResize)
+            {
+                nextLiveGlyphUpload = Stopwatch.GetTimestamp() + Stopwatch.Frequency * LiveGlyphIntervalMs / 1000;
+                if (!urgentGlyphs && !layoutChanged)
+                {
+                    // A wider or narrower clip can reuse identical glyphs. Keep
+                    // the final layout dirty so release still rechecks its fonts,
+                    // full pixel extent and exact line breaks.
+                    plane!.ProbedWidth = width;
+                    return;
+                }
+            }
+            // Reuse the two row planes. A short, fully visible row can also
+            // animate its shaped clusters inside the live upload budget.
+            bool animateWrap = !urgentGlyphs && sameScale && owner.MotionEnabled && !WindowSizing.ScreenReaderActive
+                && (glyphReflow != null || layoutChanged);
             var continuation = animateWrap ? glyphReflow?.Sample() : null;
             FinishWrap(queueDraw: false);
             if (faulted) return;
@@ -313,7 +401,8 @@ public sealed class LyricsRowPresenter : Button
             using var gamma = new GammaTransferEffect { Source = target.Glyphs, RedDisable = true, GreenDisable = true, BlueDisable = true, AlphaExponent = owner.EnhancedText ? .94f : 1, ClampOutput = true };
             using (var draw = CanvasComposition.CreateDrawingSession(target.Surface!, new Rect(0, 0, target.PixelWidth, target.PixelHeight), (float)dpi)) { draw.Clear(Colors.Transparent); draw.DrawImage(gamma); }
             target.Sprite!.Offset = new Vector3((float)-bleed, (float)-bleed, 0);
-            target.OriginalBreaks = firstBreaks; target.TranslationBreaks = secondBreaks; target.ContentHeight = height;
+            target.OriginalBreaks = firstBreaks; target.TranslationBreaks = secondBreaks;
+            target.ContentHeight = height; target.ProbedWidth = width;
             ClearLayouts(target);
             if (owner.MotionEnabled && LyricsGlyphReflow.Supports(original.Text, translation.Text))
             {
@@ -328,11 +417,15 @@ public sealed class LyricsRowPresenter : Button
             {
                 glyphReflowStatus = previous.Layouts.Length == 0 || target.Layouts.Length != previous.Layouts.Length
                     ? "missing_matching_layouts" : "edge_mask_needed";
+                bool resize = owner.InteractiveResize;
+                bool actualWrap = previous.OriginalBreaks != firstBreaks || previous.TranslationBreaks != secondBreaks;
                 if (previous.Layouts.Length > 0 && target.Layouts.Length == previous.Layouts.Length
-                    && CanShowClusterMotion(owner, Math.Max(previous.ContentHeight, height)))
+                    && CanShowClusterMotion(owner, Math.Max(previous.ContentHeight, height))
+                    && (!resize || actualWrap && original.Text.Length + translation.Text.Length <= MaximumLiveGlyphSourceLength
+                        && owner.CanStartLiveGlyphReflow(this)))
                 {
                     glyphReflow = LyricsGlyphReflow.TryStart(resources, previous.Surface!, target.Surface!, previous.Layouts,
-                        target.Layouts, (float)bleed, (float)scale, continuation, out glyphReflowStatus);
+                        target.Layouts, (float)bleed, (float)scale, continuation, out glyphReflowStatus, liveResize: resize);
                 }
                 StartWrap(previous);
             }
@@ -345,7 +438,8 @@ public sealed class LyricsRowPresenter : Button
                 }
             }
             replacedPlane = null;
-            glyphRasterizations++; glyphsDirty = false; urgentGlyphs = false; resizeUploadDeadline = 0; UpdateEffectProperties(); ShowSurface();
+            glyphRasterizations++; glyphsDirty = false; urgentGlyphs = false; resizeUploadDeadline = 0;
+            UpdateResizeClip(owner.InteractiveResize); UpdateEffectProperties(); ShowSurface();
         }
         catch (Exception error) when (error is COMException or ArgumentException or NotSupportedException or ObjectDisposedException)
         {
@@ -393,6 +487,7 @@ public sealed class LyricsRowPresenter : Button
         if (planesVisual == null)
         {
             planesVisual = plane.Sprite.Compositor.CreateContainerVisual();
+            planesVisual.RelativeSizeAdjustment = Vector2.One;
             ElementCompositionPreview.SetElementChildVisual(overlay, planesVisual);
         }
         planesVisual.Children.RemoveAll();
@@ -455,6 +550,7 @@ public sealed class LyricsRowPresenter : Button
             if (plane?.Sprite is { } current) { current.StopAnimation("Opacity"); current.Opacity = 1; current.IsVisible = actuallyVisible; }
             if (retired.Sprite is { } old) { old.StopAnimation("Opacity"); old.Opacity = 1; old.IsVisible = false; }
             AttachPlanes();
+            UpdateResizeClip(item?.Owner.InteractiveResize == true);
         }
         catch (Exception error) when (error is COMException or ObjectDisposedException) { faulted = true; ReleaseSurface(); }
         finally { retiredMotion?.Dispose(); }
@@ -511,16 +607,17 @@ public sealed class LyricsRowPresenter : Button
     {
         if (wrapTimer is { } timer) { timer.Stop(); timer.Tick -= WrapExpired; wrapTimer = null; }
         wrapDeadline = 0;
-        var oldPlane = plane; var oldSpare = sparePlane; var oldOutgoing = outgoingPlane; var oldVisual = planesVisual;
+        var oldPlane = plane; var oldSpare = sparePlane; var oldOutgoing = outgoingPlane; var oldVisual = planesVisual; var oldResizeClip = resizeClip;
         var oldMotion = glyphReflow; glyphReflow = null;
         // Native close callbacks can reenter layout. Publish the fallback state
         // before releasing any shared brush graph or drawing resource.
-        plane = sparePlane = outgoingPlane = null; planesVisual = null;
-        glyphsDirty = true; urgentGlyphs = true; resizeUploadDeadline = 0; appliedEdgeRadius = appliedSurfaceTop = appliedViewportHeight = double.NaN; NativeFallback();
+        plane = sparePlane = outgoingPlane = null; planesVisual = null; resizeClip = null;
+        glyphsDirty = true; urgentGlyphs = true; resizeUploadDeadline = nextLiveGlyphUpload = 0;
+        appliedEdgeRadius = appliedSurfaceTop = appliedViewportHeight = double.NaN; NativeFallback();
         try { ElementCompositionPreview.SetElementChildVisual(overlay, null); oldVisual?.Children.RemoveAll(); }
         catch (Exception error) when (error is COMException or ObjectDisposedException) { }
         oldMotion?.Dispose();
-        ClosePlane(oldPlane); ClosePlane(oldSpare); ClosePlane(oldOutgoing); LyricsGraphicsResources.Close(oldVisual);
+        ClosePlane(oldPlane); ClosePlane(oldSpare); ClosePlane(oldOutgoing); LyricsGraphicsResources.Close(oldVisual); LyricsGraphicsResources.Close(oldResizeClip);
     }
     private static void ClosePlane(GlyphPlane? target)
     {

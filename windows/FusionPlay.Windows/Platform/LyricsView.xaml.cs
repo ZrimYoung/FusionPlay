@@ -42,6 +42,7 @@ public sealed partial class LyricsView : UserControl, IDisposable
     private readonly HashSet<LyricsRowPresenter> realized = [];
     private readonly Queue<LyricsRowPresenter> glyphQueue = new();
     private readonly HashSet<LyricsRowPresenter> pendingGlyphs = [];
+    private bool resizeEdgesPending;
     private LyricsGraphicsResources? graphicsResources;
     private bool graphicsUnavailable;
     private bool rowsNeedStyle, graphicsRecoveryQueued;
@@ -73,7 +74,9 @@ public sealed partial class LyricsView : UserControl, IDisposable
     internal global::Windows.UI.Text.FontWeight TranslationWeight { get; private set; } = Microsoft.UI.Text.FontWeights.SemiBold;
     internal double TextScale => observedTextScale;
     internal double Bleed => compact ? 16 : 24;
-    internal double BodySize => compact ? Math.Clamp(ActualWidth * .075, 20, 28) : Math.Clamp(ActualWidth * .075, 25, 34);
+    private double ResponsiveBodySize => compact ? Math.Clamp(ActualWidth * .075, 20, 28) : Math.Clamp(ActualWidth * .075, 25, 34);
+    internal double BodySize => heldResizeBodySize ?? ResponsiveBodySize;
+    internal double LyricsFontScale => preferences.LyricsTextScalePercent / 100d;
     internal bool CanSeek => canSeek && connected && !loading;
     internal int ActiveIndex => activeIndex;
     internal bool Timed => document.IsTimed;
@@ -94,11 +97,13 @@ public sealed partial class LyricsView : UserControl, IDisposable
         glyphTimer = DispatcherQueue.CreateTimer(); glyphTimer.IsRepeating = false; glyphTimer.Interval = TimeSpan.FromMilliseconds(16); glyphTimer.Tick += DrawQueuedGlyphs;
         resizeQuietTimer = DispatcherQueue.CreateTimer();
         resizeQuietTimer.IsRepeating = false;
-        resizeQuietTimer.Interval = TimeSpan.FromMilliseconds(180);
+        resizeQuietTimer.Interval = TimeSpan.FromMilliseconds(ResizeQuietMilliseconds);
         resizeQuietTimer.Tick += ResizeQuietElapsed;
         followMotionTimer = DispatcherQueue.CreateTimer();
         followMotionTimer.IsRepeating = true;
-        followMotionTimer.Interval = TimeSpan.FromMilliseconds(16);
+        // The compositor animates position. This timer only samples edge
+        // effects and retires the translation after the wave has settled.
+        followMotionTimer.Interval = TimeSpan.FromMilliseconds(48);
         followMotionTimer.Tick += FollowMotionTick;
         list.Loaded += ListLoaded;
         list.ContainerContentChanging += ContainerChanging;
@@ -150,6 +155,10 @@ public sealed partial class LyricsView : UserControl, IDisposable
             int active = document.ActiveLineIndex(lastPosition);
             if (active != activeIndex)
             {
+                // A hidden page can wait long after the switch. On normal
+                // playback, follow the latest line when it eventually opens.
+                if (!PresentationLoaded && incomingReadingPosition is { } pending && pending.BrowseUntil <= Stopwatch.GetTimestamp())
+                    incomingReadingPosition = null;
                 int previous = activeIndex;
                 activeIndex = active;
                 stateChanged = true;
@@ -165,7 +174,7 @@ public sealed partial class LyricsView : UserControl, IDisposable
     private bool SetTypography(UiPreferences value)
     {
         if (ReferenceEquals(preferences, value) && typographyKey.Length > 0) return false;
-        string key = value.UiFontFamily + ":" + value.UiFontWeight + ":" + value.PlayerTextRendering;
+        string key = value.UiFontFamily + ":" + value.UiFontWeight + ":" + value.PlayerTextRendering + ":" + value.LyricsTextScalePercent;
         preferences = value;
         if (key == typographyKey) return false;
         typographyKey = key; var family = UiTypography.Resolve(value.UiFontFamily); LyricFont = new FontFamily(family.Name);
@@ -178,10 +187,18 @@ public sealed partial class LyricsView : UserControl, IDisposable
         bool contrast = accessibility.HighContrast, effects, motion; double textScale;
         try { effects = settings.AdvancedEffectsEnabled && !contrast; motion = settings.AnimationsEnabled && !contrast; textScale = settings.TextScaleFactor; }
         catch (COMException) { effects = motion = false; textScale = observedTextScale; }
-        bool changed = HighContrast != contrast || EffectsEnabled != effects || MotionEnabled != motion || textScale != observedTextScale;
-        if (MotionEnabled != motion || list.ItemContainerTransitions == null && motion)
-            list.ItemContainerTransitions = motion ? (TransitionCollection)Resources["LyricsReflowTransitions"] : null;
-        HighContrast = contrast; EffectsEnabled = effects; MotionEnabled = motion; observedTextScale = textScale; return changed;
+        bool motionChanged = MotionEnabled != motion;
+        bool changed = HighContrast != contrast || EffectsEnabled != effects || motionChanged || textScale != observedTextScale;
+        HighContrast = contrast; EffectsEnabled = effects; MotionEnabled = motion; observedTextScale = textScale;
+        if (motionChanged) UpdateRowTransitions();
+        return changed;
+    }
+    private void UpdateRowTransitions()
+    {
+        // Glyphs animate real wrap changes. A simultaneous XAML reposition
+        // transition would also move the same rows underneath them.
+        var transitions = MotionEnabled && !ViewportResizePending ? (TransitionCollection)Resources["LyricsReflowTransitions"] : null;
+        if (!ReferenceEquals(list.ItemContainerTransitions, transitions)) list.ItemContainerTransitions = transitions;
     }
     private void Localize()
     {
@@ -205,6 +222,7 @@ public sealed partial class LyricsView : UserControl, IDisposable
     {
         if (disposed) return; loaded = true; RefreshPresentation(); subscribedRoot = XamlRoot; observedRasterScale = XamlRoot?.RasterizationScale ?? 1; if (subscribedRoot != null) subscribedRoot.Changed += RootChanged;
         LayoutUpdated += ReadingLayoutUpdated;
+        UpdateRowTransitions();
         AttachScroller(); UpdateGeometry(); RefreshRows(style: true); ScheduleFollow(animated: false);
     }
     private void ViewUnloaded(object sender, RoutedEventArgs args)
@@ -237,6 +255,7 @@ public sealed partial class LyricsView : UserControl, IDisposable
     {
         if (scroller == null) return;
         scroller.ViewChanged -= ScrollChanged; scroller.DirectManipulationStarted -= DirectManipulation; scroller = null;
+        followScroll = null;
     }
     private void ViewSizeChanged(object sender, SizeChangedEventArgs args)
     {
@@ -246,25 +265,39 @@ public sealed partial class LyricsView : UserControl, IDisposable
         if (widthChanged && args.PreviousSize.Width > 0 && PresentationLoaded)
             BeginReflow();
         UpdateGeometry();
-        if (widthChanged) RefreshRows(style: true);
+        if (widthChanged && !InteractiveResize) RefreshRows(style: true);
         if (viewportReflow) QueueReadingAnchorRestore();
-        else ScheduleFollow(animated: false);
+        else if (!nativeViewportResize) ScheduleFollow(animated: false);
     }
     private void UpdateGeometry()
     {
         list.Margin = new Thickness(-Bleed, 0, -Bleed, 0);
-        double height = ViewportHeight;
-        topSpace.Height = document.IsTimed ? Math.Max(14, height * .32) : Math.Max(12, height * .30) + 14;
-        bottomSpace.Height = document.IsTimed ? Math.Max(14, height * .68) : Math.Max(12, height * .45) + 14;
+        // Keep the scroll extent independent of pointer-height samples. Apply
+        // the new top/bottom room once when the native drag exits.
+        if (!resizePaddingHeld)
+        {
+            UpdateViewportPadding();
+            resizePaddingHeld = nativeViewportResize && PresentationLoaded;
+        }
         QueueEdges();
+    }
+    private bool UpdateViewportPadding()
+    {
+        double height = ViewportHeight;
+        double top = document.IsTimed ? Math.Max(14, height * .32) : Math.Max(12, height * .30) + 14;
+        double bottom = document.IsTimed ? Math.Max(14, height * .68) : Math.Max(12, height * .45) + 14;
+        if (topSpace.Height == top && bottomSpace.Height == bottom) return false;
+        topSpace.Height = top; bottomSpace.Height = bottom;
+        return true;
     }
     private void ScrollChanged(object? sender, ScrollViewerViewChangedEventArgs args)
     {
         QueueEdges();
         // Native inertia continues after the last wheel/pointer event. Resume
         // only after scrolling itself has been quiet for the full interval.
-        if (browsing && !viewportReflow) RestartBrowsingDeadline();
-        if (!ViewportResizePending) RememberReadingAnchor();
+        if (browsing && !ViewportResizePending) RestartBrowsingDeadline();
+        if (ViewportResizePending) AnchorViewChanged(args.IsIntermediate);
+        else if (followMotion == null) RememberReadingAnchor();
     }
     private void DirectManipulation(object? sender, object args) => BeginBrowsing();
     private void WheelChanged(object sender, PointerRoutedEventArgs args)
@@ -288,7 +321,7 @@ public sealed partial class LyricsView : UserControl, IDisposable
     private void BeginBrowsing()
     {
         if (disposed || !document.IsTimed) return;
-        StopFollowMotion();
+        StopFollowMotion(keepReadingPosition: true);
         ClearReadingAnchor();
         browsing = true; ++followRevision; RestartBrowsingDeadline();
     }
@@ -316,6 +349,7 @@ public sealed partial class LyricsView : UserControl, IDisposable
     private void ScheduleFollow(bool animated, bool explicitRequest = false, bool adjacentAdvance = false)
     {
         if (!PresentationLoaded || browsing || !document.IsTimed || !lastPosition.HasValue || (!explicitRequest && WindowSizing.ScreenReaderActive)) return;
+        if (incomingReadingPosition != null && !restoringIncomingPosition) return;
         if (ViewportResizePending)
         {
             followAfterReflow = true;
@@ -326,7 +360,8 @@ public sealed partial class LyricsView : UserControl, IDisposable
     }
     private void Follow(int revision, bool animated, bool explicitRequest, bool realize, bool adjacentAdvance = false)
     {
-        if (!PresentationLoaded || revision != followRevision || ViewportResizePending || browsing || !document.IsTimed || !lastPosition.HasValue || (!explicitRequest && WindowSizing.ScreenReaderActive)) return;
+        if (!PresentationLoaded || revision != followRevision || ViewportResizePending || incomingReadingPosition != null || browsing
+            || !document.IsTimed || !lastPosition.HasValue || (!explicitRequest && WindowSizing.ScreenReaderActive)) return;
         AttachScroller(); if (scroller == null || items.Length == 0 || ViewportHeight <= 0) return;
         int index = Math.Max(0, activeIndex);
         if (!TryReadingBounds(items[index], out double y, out double height))
@@ -343,20 +378,28 @@ public sealed partial class LyricsView : UserControl, IDisposable
             double target = LyricsViewport.FollowOffset(scroller.VerticalOffset, y, height, ViewportHeight, scroller.ScrollableHeight);
             if (Math.Abs(target - scroller.VerticalOffset) > .5)
             {
-                if (animated && adjacentAdvance && CanAnimateFollow)
-                    StartFollowMotion(scroller.VerticalOffset, target);
-                else
+                if (!(animated && adjacentAdvance && CanAnimateFollow && StartFollowMotion(target)))
                 {
                     StopFollowMotion();
                     scroller.ChangeView(null, target, null, disableAnimation: !animated);
                 }
             }
-            else StopFollowMotion();
+            else if (!animated || !adjacentAdvance) StopFollowMotion();
         }
         catch (ArgumentException) { }
         QueueEdges();
     }
-    internal void Register(LyricsRowPresenter row) { if (disposed) return; realized.Add(row); row.ApplyState(style: true); QueueEdges(); }
+    internal void Register(LyricsRowPresenter row)
+    {
+        if (disposed) return;
+        realized.Add(row);
+        if (followMotion != null) followRowsNeedLayout = true;
+        row.ApplyState(style: true);
+        QueueEdges();
+    }
+    internal bool CanStartLiveGlyphReflow(LyricsRowPresenter row)
+        => !realized.Any(candidate => !ReferenceEquals(candidate, row) && candidate.GlyphReflowClusterCount > 0);
+
     internal void Unregister(LyricsRowPresenter row)
     {
         ResetRowMotion(row);
@@ -379,10 +422,17 @@ public sealed partial class LyricsView : UserControl, IDisposable
     }
     private void QueueEdges()
     {
-        if (!PresentationLoaded || edgeQueued) return;
+        if (!PresentationLoaded) return;
+        if (InteractiveResize)
+        {
+            resizeEdgesPending = true;
+            if (!glyphTimer.IsRunning) glyphTimer.Start();
+            return;
+        }
+        if (edgeQueued) return;
         edgeQueued = DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
-            edgeQueued = false; if (!PresentationLoaded) return;
+            edgeQueued = false; if (!PresentationLoaded || InteractiveResize) return;
             foreach (var row in realized.ToArray()) row.UpdateEdge();
         });
     }
@@ -413,6 +463,8 @@ public sealed partial class LyricsView : UserControl, IDisposable
         for (DependencyObject? current = this; current != null; current = VisualTreeHelper.GetParent(current))
             if (current is FrameworkElement element && element.Visibility != Visibility.Visible) { visible = false; break; }
         bool changed = visible != presentationVisible; presentationVisible = visible;
+        if (InteractiveResize && PresentationLoaded)
+            heldResizeBodySize ??= ResponsiveBodySize;
         if (!visible && (changed || pendingGlyphs.Count > 0))
         {
             CancelGlyphQueue();
@@ -446,6 +498,11 @@ public sealed partial class LyricsView : UserControl, IDisposable
     private void DrawQueuedGlyphs(DispatcherQueueTimer sender, object args)
     {
         if (!PresentationLoaded) { CancelGlyphQueue(); return; }
+        if (resizeEdgesPending)
+        {
+            resizeEdgesPending = false;
+            foreach (var row in realized.ToArray()) row.UpdateEdge();
+        }
         // Resize can invalidate several rows together. Bound their CPU uploads,
         // while scroll blur and fading continue immediately on the compositor.
         long started = Stopwatch.GetTimestamp(); int drawn = 0, remaining = glyphQueue.Count;
@@ -455,13 +512,14 @@ public sealed partial class LyricsView : UserControl, IDisposable
             if (!row.GlyphUploadReady) { glyphQueue.Enqueue(row); continue; }
             pendingGlyphs.Remove(row);
             row.RenderPendingGlyphs(); drawn++;
-            if (drawn >= 3 || Stopwatch.GetElapsedTime(started).TotalMilliseconds >= 4) break;
+            if (drawn >= (InteractiveResize ? 1 : 3) || Stopwatch.GetElapsedTime(started).TotalMilliseconds >= 4) break;
         }
-        if (glyphQueue.Count > 0) glyphTimer.Start();
+        if (glyphQueue.Count > 0 || resizeEdgesPending) glyphTimer.Start();
     }
     private void CancelGlyphQueue()
     {
-        glyphTimer.Stop(); foreach (var row in pendingGlyphs) row.CancelQueuedDraw(); pendingGlyphs.Clear(); glyphQueue.Clear();
+        glyphTimer.Stop(); resizeEdgesPending = false;
+        foreach (var row in pendingGlyphs) row.CancelQueuedDraw(); pendingGlyphs.Clear(); glyphQueue.Clear();
     }
     public void Dispose()
     {
@@ -470,6 +528,7 @@ public sealed partial class LyricsView : UserControl, IDisposable
         ResetViewportMotion();
         resizeQuietTimer.Tick -= ResizeQuietElapsed;
         followMotionTimer.Tick -= FollowMotionTick;
+        followClock?.Dispose(); followClock = null;
         settings.AdvancedEffectsEnabledChanged -= EffectsChanged; settings.ColorValuesChanged -= EffectsChanged; settings.TextScaleFactorChanged -= TextScaleChanged; L.Changed -= Localize;
         if (subscribedRoot != null) subscribedRoot.Changed -= RootChanged; subscribedRoot = null; DetachScroller();
         foreach (var row in realized.ToArray()) { row.StopAnimations(); row.ReleaseSurface(); } realized.Clear(); list.ItemsSource = null; items = []; document = LyricsDocument.Empty; SeekRequested = null;

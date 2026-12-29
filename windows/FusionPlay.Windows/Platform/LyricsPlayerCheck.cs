@@ -5,6 +5,7 @@ using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.Text;
 using System.Text.Json;
 using FusionPlay.Core;
+using Microsoft.UI.Composition;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
@@ -12,6 +13,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
@@ -32,7 +34,10 @@ internal static class LyricsPlayerCheck
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsWindowVisible(nint window);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetClientRect(nint window, out NativeRect rect);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetWindowRect(nint window, out NativeRect rect);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint window);
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")] private static extern nint SendMessage(nint window, uint message, nuint argument, nint data);
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")] private static extern nint SendSizing(nint window, uint message, nuint argument, ref NativeRect rect);
     [StructLayout(LayoutKind.Sequential)] private struct NativeRect { public int Left, Top, Right, Bottom; }
     private sealed class CheckFailure(string code) : Exception(code);
     private sealed record Box(double X, double Y, double Width, double Height);
@@ -58,6 +63,7 @@ internal static class LyricsPlayerCheck
         byte[]? originalPreferences = null; HashSet<string> originalInvalid = [];
         byte[] coverBytes = []; BitmapImage? cover = null;
         ulong revision = 0;
+        TimeSpan playbackTime = TimeSpan.Zero;
         string timed = "[ti:Synthetic fixture]\n[00:00.000]A quiet beginning\n[00:00.000]合成歌词 · 开始\n[00:02.000]Blue turns into gold\n[00:02.000]蓝色渐渐变成金色\n[00:04.000]A line for this moment\n[00:06.000]Music connects the room\n[00:08.000]合成的下一句\n[00:10.000]The final fixture line";
         var source = new ReceiverSnapshot { ControlsAvailable = true, Phase = ReceiverPhase.Playing, TrackId = "lyrics-fixture", Title = "Synthetic fixture", Artist = "Generated test media", DurationMs = 30_000, PositionMs = 2_000, LyricsText = "", ArtworkUrl = "fixture:color-blocks" };
 
@@ -106,6 +112,13 @@ internal static class LyricsPlayerCheck
             return new(box.X, box.Y, box.Width, box.Height);
         }
         bool LyricsVisible() => Field(main!, "lyricsVisible") is true;
+        bool TryToggleCurrentLyrics() => typeof(MainWindow).GetMethod("ToggleCurrentLyrics", Private)!.Invoke(main, null) is true;
+        bool Presented(UIElement element)
+        {
+            for (DependencyObject? current = element; current != null; current = VisualTreeHelper.GetParent(current))
+                if (current is UIElement { Visibility: Visibility.Collapsed }) return false;
+            return true;
+        }
         string MetadataTypography() => string.Join("|", new[] { "MiniTitle", "MiniArtist", "TitleText", "ArtistText" }
             .Select(name => Find<PlayerText>(name)).Select(text => $"{text.FontFamily.Source}:{text.FontWeight.Weight}:{text.FontSize}"));
         async Task WaitLyrics()
@@ -317,8 +330,12 @@ internal static class LyricsPlayerCheck
         }
         void RequireMainInteraction()
         {
-            Require(Find<Grid>("MiniControlsTransitionLayer").IsHitTestVisible && Find<Grid>("MiniLyricsHost").IsHitTestVisible
-                && Find<Grid>("ExpandedDetails").IsHitTestVisible && Find<Grid>("ExpandedLyricsHost").IsHitTestVisible
+            var pager = (CompactLyricsPager)Field(main!, "miniPager")!;
+            bool lyricPage = pager.Active && pager.ShowingLyrics;
+            bool lyricsAvailable = model!.Preferences.Value.LyricsDisplayMode == "automatic" && model.LyricsAvailable;
+            Require(Find<Grid>("MiniControlsTransitionLayer").IsHitTestVisible == !lyricPage
+                && Find<Grid>("MiniLyricsHost").IsHitTestVisible == (lyricsAvailable && (!pager.Active || lyricPage))
+                && Find<Grid>("ExpandedDetails").IsHitTestVisible && Find<Grid>("ExpandedLyricsHost").IsHitTestVisible == lyricsAvailable
                 && Find<ProgressSeekButton>("MiniProgressSeek").IsEnabled && Find<ProgressSeekButton>("ProgressSeek").IsEnabled,
                 "main_lyrics_transition_left_interaction_disabled");
         }
@@ -365,8 +382,21 @@ internal static class LyricsPlayerCheck
                 transitioning = active, content_running = transition.IsRunning, retained_scene = transition.RetainedScene?.Name,
                 transition.AnimationFailures, seek_enabled = Find<ProgressSeekButton>("MiniProgressSeek").IsEnabled,
                 backdrop_cache_references_checked = cacheChecks, scene_backing_visible = backing.Visibility == Visibility.Visible,
+                mini_reading_row = ReadingRowFrame("MiniLyricsHost", miniVisible),
+                expanded_reading_row = ReadingRowFrame("ExpandedLyricsHost", expandedVisible),
                 visible_presentation_verified = false
             });
+        }
+        object? ReadingRowFrame(string hostName, bool sceneVisible)
+        {
+            var host = Find<Grid>(hostName);
+            if (!sceneVisible || host.Children.OfType<LyricsView>().SingleOrDefault() is not { ActiveIndex: >= 0 } view)
+                return null;
+            var list = Descendants(view).OfType<ListView>().SingleOrDefault();
+            if (list?.ContainerFromIndex(view.ActiveIndex) is not FrameworkElement row || row.ActualHeight <= 0) return null;
+            double top = row.TransformToVisual(view).TransformPoint(new Point()).Y;
+            return new { index = view.ActiveIndex, top, row_height = row.ActualHeight, viewport_height = view.ActualHeight,
+                host_base_opacity = ElementCompositionPreview.GetElementVisual(host).Opacity };
         }
         async Task TraceResponsiveTransition(string label, int milliseconds, List<bool> activeFrames, bool requireInteractive = false)
         {
@@ -500,6 +530,409 @@ internal static class LyricsPlayerCheck
             cases.Add("actual_hidden_background_switch_preserves_cover_lyrics_and_layout_" + (compact ? "compact" : "expanded"));
         }
 
+        async Task CheckNativeResizeTypography()
+        {
+            const string mixed = "오늘의 테스트 글꼴을 확인해요 · A mixed Hangul line keeps its reading position through each width change";
+            const int activeLine = 5;
+            const uint enterSizeMove = 0x0231, sizing = 0x0214, exitSizeMove = 0x0232;
+            const int startingWidth = 520, startingHeight = 780;
+            int[] widths = [488, 388, 466, 378, 450, 354, 396, 340];
+            await OnUi(queue!, () =>
+            {
+                model!.Preferences.Update(model.Preferences.Value with
+                {
+                    LyricsDisplayMode = "automatic", CoverLyricsPane = "automatic", PlayerTextRendering = "enhanced", AlwaysShowControls = true
+                });
+                Accept(source with
+                {
+                    TrackId = "native-resize-typography", Phase = ReceiverPhase.Paused, Title = "표시 글꼴 · Mixed title", PositionMs = activeLine * 1_000,
+                    LyricsText = string.Join('\n', Enumerable.Range(0, 17).Select(index =>
+                        $"[00:{index:00}.000]{(index == activeLine ? mixed : $"두 번째 줄 · Synthetic lyric {index} remains available while the viewport changes")}"))
+                });
+                WindowSizing.ResizeContent(main!, startingWidth, startingHeight);
+            });
+            await WaitLyrics();
+            LyricsRowPresenter? row = null;
+            LyricsView? view = null;
+            PlayerText? title = null;
+            bool HasBlur(LyricsView value) => Descendants(value).OfType<LyricsRowPresenter>().Any(candidate =>
+                candidate.UsesCompositionSurface && Field(candidate, "appliedEdgeRadius") is double radius && radius > .05);
+            for (int attempt = 0; attempt < 25; attempt++)
+            {
+                bool ready = false;
+                await OnUi(queue!, () =>
+                {
+                    Background(); var size = MainSize(); Arrange(Root(), size.Width, size.Height);
+                    var currentView = Find<Grid>("MiniLyricsHost").Children.OfType<LyricsView>().Single();
+                    view = currentView;
+                    title = Find<PlayerText>("MiniTitle");
+                    var rows = Descendants(currentView).OfType<LyricsRowPresenter>().ToArray();
+                    row = rows.FirstOrDefault(item => item.Item?.Line.Text == mixed);
+                    ready = row != null && (currentView.HighContrast || row.UsesCompositionSurface && title.UsesEnhancedSurface)
+                        && (!currentView.EffectsEnabled || HasBlur(currentView));
+                });
+                if (ready) break;
+                await Task.Delay(40);
+            }
+            (string Family, ushort Weight, double Size, string Language) StyleOf(TextBlock text) =>
+                (text.FontFamily.Source, text.FontWeight.Weight, text.FontSize, text.Language);
+
+            (string Family, ushort Weight, double Size, string Language) originalStyle = default;
+            bool composition = false, enhancedMetadata = false, nativeGesture = false, trackAnchor = false, expectWrapMotion = false;
+            object? metadataSurface = null;
+            LyricsRowItem? anchorItem = null;
+            long glyphs = 0, glyphsDuringHold = 0, transitionsBeforeRelease = 0;
+            double initialTextHeight = 0, anchorTop = 0, maximumAnchorDrift = 0;
+            double? initialGlyphHeight = null;
+            int liveSamples = 0, blurSamples = 0;
+            int paddedBlurRows = 0, leftFeatherPixels = 0, rightFeatherPixels = 0;
+            NativeRect originalWindow = default;
+            double rasterScale = 1, windowAspect = 1;
+            int frameWidth = 0, frameHeight = 0;
+            double RowTop() => row!.TransformToVisual(view!).TransformPoint(new Point()).Y;
+            double? GlyphHeight() => Field(row!, "plane") is { } plane && Field(plane, "ContentHeight") is double height ? height : null;
+
+            void SampleAnchor()
+            {
+                if (!trackAnchor) return;
+                Require(ReferenceEquals(row!.Item, anchorItem), "native_resize_replaced_reading_anchor");
+                maximumAnchorDrift = Math.Max(maximumAnchorDrift, Math.Abs(RowTop() - anchorTop));
+                liveSamples++;
+            }
+
+            void ApplyNativeWidth(int width)
+            {
+                var proposed = originalWindow;
+                proposed.Right = proposed.Left + frameWidth + (int)Math.Round(width * rasterScale);
+                proposed.Bottom = proposed.Top + frameHeight + (int)Math.Round(width * windowAspect * rasterScale);
+                _ = SendSizing(mainHwnd, sizing, 8, ref proposed); // WMSZ_BOTTOMRIGHT
+                WindowSizing.ResizeContent(main!, (proposed.Right - proposed.Left - frameWidth) / rasterScale,
+                    (proposed.Bottom - proposed.Top - frameHeight) / rasterScale);
+            }
+
+            void CheckVisualsDuringResize()
+            {
+                Require(ReferenceEquals(row, Descendants(view!).OfType<LyricsRowPresenter>().FirstOrDefault(item => item.Item?.Line.Text == mixed))
+                    && row!.UsesCompositionSurface == composition, "resize_font_mixed_lyric_rendering_changed_during_hold");
+                Require(title!.UsesEnhancedSurface == enhancedMetadata && ReferenceEquals(Field(title, "surface"), metadataSurface),
+                    "resize_font_metadata_surface_changed_during_hold");
+                Require(row!.CachedPlaneCount <= 2, "native_resize_exceeded_two_glyph_planes");
+                if (HasBlur(view!)) blurSamples++;
+            }
+
+            void CheckBlurFeather()
+            {
+                var activeView = view!;
+                if (!activeView.EffectsEnabled) return;
+                double bleed = activeView.Bleed;
+                foreach (var candidate in Descendants(activeView).OfType<LyricsRowPresenter>())
+                {
+                    if (!candidate.UsesCompositionSurface || Field(candidate, "appliedEdgeRadius") is not double radius || radius <= .5
+                        || Field(candidate, "resizeClip") is not InsetClip clip
+                        || Field(candidate, "overlay") is not FrameworkElement overlay
+                        || Field(candidate, "appliedSurfaceTop") is not double surfaceTop
+                        || Field(candidate, "appliedViewportHeight") is not double viewportHeight) continue;
+
+                    Require(Math.Abs(clip.LeftInset + bleed) <= .1 && Math.Abs(clip.RightInset + bleed) <= .1
+                        && Math.Abs(clip.TopInset + bleed) <= .1 && clip.BottomInset <= 0 && clip.BottomInset >= -bleed,
+                        "native_resize_blur_soft_edges_hard_clipped");
+                    var origin = overlay.TransformToVisual(Root()).TransformPoint(new Point());
+                    Require(origin.X + clip.LeftInset >= -1 && origin.X + overlay.ActualWidth - clip.RightInset <= Root().ActualWidth + 1,
+                        "native_resize_blur_guard_exceeds_window");
+                    paddedBlurRows++;
+
+                    using var capture = candidate.CaptureForCheck();
+                    if (capture == null) continue;
+                    int width = checked((int)capture.SizeInPixels.Width), height = checked((int)capture.SizeInPixels.Height);
+                    double scale = width / capture.Size.Width;
+                    byte[] pixels = capture.GetPixelBytes();
+                    for (int y = 0; y < height; y++)
+                    {
+                        double viewY = surfaceTop + (y + .5) / scale;
+                        int index = (y * width * 4) + 3;
+                        for (int x = 0; x < width; x++, index += 4)
+                        {
+                            if (pixels[index] <= 2) continue;
+                            Require(viewY >= -1 && viewY <= viewportHeight + 1, "native_resize_blur_escaped_vertical_viewport_mask");
+                            double localX = (x + .5) / scale - bleed;
+                            if (localX >= clip.LeftInset && localX < 0) leftFeatherPixels++;
+                            if (localX > overlay.ActualWidth && localX <= overlay.ActualWidth - clip.RightInset) rightFeatherPixels++;
+                        }
+                    }
+                }
+                Require(paddedBlurRows > 0 && leftFeatherPixels + rightFeatherPixels > 0, "native_resize_blur_no_pixels_in_feather_allowance");
+            }
+            try
+            {
+                await OnUi(queue!, () =>
+                {
+                    Require(row != null && view != null && title != null, "resize_font_mixed_lyric_not_realized");
+                    var active = row!;
+                    var activeView = view!;
+                    var metadata = title!;
+                    var original = (TextBlock)Field(active, "original")!;
+                    originalStyle = StyleOf(original); initialTextHeight = original.ActualHeight; composition = active.UsesCompositionSurface;
+                    enhancedMetadata = metadata.UsesEnhancedSurface;
+                    Require(activeView.HighContrast || composition && enhancedMetadata, "resize_font_enhanced_rendering_not_ready");
+                    Require(!activeView.EffectsEnabled || HasBlur(activeView), "resize_font_edge_blur_not_ready");
+                    trackAnchor = !WindowSizing.ScreenReaderActive;
+                    expectWrapMotion = trackAnchor && activeView.MotionEnabled && composition;
+                    anchorTop = RowTop(); anchorItem = active.Item;
+                    metadataSurface = Field(metadata, "surface");
+                    glyphs = active.GlyphRasterizations; initialGlyphHeight = GlyphHeight();
+                    Require(GetWindowRect(mainHwnd, out originalWindow), "resize_font_window_bounds_missing");
+                    Require(GetClientRect(mainHwnd, out var client), "resize_font_client_bounds_missing");
+                    rasterScale = Math.Max(96, GetDpiForWindow(mainHwnd)) / 96.0;
+                    frameWidth = originalWindow.Right - originalWindow.Left - client.Right + client.Left;
+                    frameHeight = originalWindow.Bottom - originalWindow.Top - client.Bottom + client.Top;
+                    windowAspect = (client.Bottom - client.Top) / (double)(client.Right - client.Left);
+                    _ = SendMessage(mainHwnd, enterSizeMove, 0, 0);
+                    nativeGesture = true;
+                    ApplyNativeWidth(startingWidth);
+                    Require(activeView.InteractiveResize, "resize_font_native_gesture_not_started");
+                    CheckVisualsDuringResize();
+                });
+                foreach (int width in widths)
+                {
+                    await OnUi(queue!, () => ApplyNativeWidth(width));
+                    await Task.Delay(72);
+                    await OnUi(queue!, () =>
+                    {
+                        Background(); var size = MainSize(); Arrange(Root(), size.Width, size.Height);
+                        Require(Math.Abs(size.Width - width) <= 2 && view!.InteractiveResize, "resize_font_native_geometry_not_applied");
+                        CheckVisualsDuringResize();
+                        var active = row!;
+                        Require(StyleOf((TextBlock)Field(active, "original")!) == originalStyle, "resize_font_mixed_lyric_style_changed_during_hold");
+                        SampleAnchor();
+                    });
+                }
+                // Give the last narrow stop a bounded opportunity to repaint
+                // using its real wrap while the native gesture is still open.
+                var repaintDeadline = Stopwatch.StartNew();
+                bool measuredNarrowGlyphs = false;
+                while (composition && !measuredNarrowGlyphs && repaintDeadline.ElapsedMilliseconds < 900)
+                {
+                    await Task.Delay(45);
+                    await OnUi(queue!, () =>
+                    {
+                        glyphsDuringHold = row!.GlyphRasterizations - glyphs;
+                        measuredNarrowGlyphs = glyphsDuringHold > 0 && GlyphHeight() - initialGlyphHeight is > 2;
+                    });
+                }
+                await OnUi(queue!, () =>
+                {
+                    Require(((TextBlock)Field(row!, "original")!).ActualHeight > initialTextHeight + 2, "native_resize_narrower_measurement_did_not_wrap");
+                    Require(!composition || measuredNarrowGlyphs, "native_resize_froze_the_old_glyphs_until_release");
+                    Require(!view!.EffectsEnabled || blurSamples > 1, "resize_font_edge_blur_disappeared_during_hold");
+                    CheckBlurFeather();
+                    transitionsBeforeRelease = row!.WrapTransitionsStarted;
+                    // Change to a differently wrapped width and release in one
+                    // UI turn, before the scheduled live redraw can run.
+                    ApplyNativeWidth(startingWidth);
+                    _ = SendMessage(mainHwnd, exitSizeMove, 0, 0);
+                    nativeGesture = false;
+                });
+            }
+            finally
+            {
+                if (nativeGesture) await OnUi(queue!, () => { _ = SendMessage(mainHwnd, exitSizeMove, 0, 0); });
+            }
+            bool observedFinalWrap = false;
+            for (int attempt = 0; expectWrapMotion && attempt < 25 && !observedFinalWrap; attempt++)
+            {
+                await Task.Delay(18);
+                await OnUi(queue!, () => observedFinalWrap = row!.WrapTransitionsStarted > transitionsBeforeRelease);
+            }
+            await Task.Delay(550);
+            await OnUi(queue!, () => Pass("live_native_resize_wraps_without_changing_fonts_blur_or_reading_anchor", () =>
+            {
+                var active = row!;
+                var settled = StyleOf((TextBlock)Field(active, "original")!);
+                Require(!view!.InteractiveResize && active.Item?.Line.Text == mixed && active.UsesCompositionSurface == composition,
+                    "resize_font_mixed_lyric_rendering_not_restored_after_release");
+                Require(title!.UsesEnhancedSurface == enhancedMetadata, "resize_font_metadata_rendering_not_restored_after_release");
+                Require(settled.Family == originalStyle.Family && settled.Weight == originalStyle.Weight && settled.Language == originalStyle.Language,
+                    "resize_font_mixed_lyric_face_changed_after_release");
+                Require(!expectWrapMotion || observedFinalWrap, "native_resize_final_wrap_did_not_animate");
+                Require(!active.WrapTransitionActive && active.CachedPlaneCount <= 2,
+                    "native_resize_wrap_did_not_release_its_outgoing_plane");
+                SampleAnchor();
+                animationSamples.Add(new { stage = "native_resize_typography", composition, enhanced_metadata = enhancedMetadata,
+                    edge_blur_maintained = blurSamples > 1, checked_widths = widths, maximum_anchor_drift = maximumAnchorDrift,
+                    padded_blur_rows = paddedBlurRows, left_feather_pixels = leftFeatherPixels, right_feather_pixels = rightFeatherPixels,
+                    reading_anchor_samples = liveSamples, final_wrap_motion_expected = expectWrapMotion, observed_final_wrap = observedFinalWrap,
+                    originalStyle.Family, originalStyle.Weight, size_during_hold = originalStyle.Size, size_after_release = settled.Size,
+                    rasterizations_during_hold = glyphsDuringHold, added_rasterizations_after_release = active.GlyphRasterizations - glyphs - glyphsDuringHold });
+                Require(!trackAnchor || liveSamples == widths.Length + 1 && maximumAnchorDrift <= 2,
+                    "native_resize_reading_anchor_jittered");
+            }));
+        }
+
+        async Task CheckResponsiveReadingPosition()
+        {
+            if (WindowSizing.ScreenReaderActive) return;
+            const int browseLine = 10;
+            LyricsView ActiveLyrics() => (LyricsView)Field(main!, Field(main!, "compact") is true ? "miniLyrics" : "expandedLyrics")!;
+            ListView LyricsList(LyricsView view) => Descendants(view).OfType<ListView>().Single();
+            await OnUi(queue!, () =>
+            {
+                model!.Preferences.Update(model.Preferences.Value with
+                {
+                    NarrowPlayerLayout = "cover", CoverLyricsPane = "expanded", LyricsDisplayMode = "automatic"
+                });
+                Accept(source with
+                {
+                    TrackId = "responsive-reading-position", Phase = ReceiverPhase.Paused, PositionMs = 2_000,
+                    LyricsText = string.Join('\n', Enumerable.Range(0, 30).Select(index =>
+                        $"[00:{index:00}.000]Line {index:00} · Reading position stays on this line when the layout changes"))
+                });
+                WindowSizing.ResizeContent(main!, 620, 800);
+            });
+            await WaitLyrics();
+            await Task.Delay(250);
+            await OnUi(queue!, () =>
+            {
+                var size = MainSize(); Arrange(Root(), size.Width, size.Height);
+                var view = ActiveLyrics();
+                Require(view.PresentationLoaded && Field(main!, "compact") is false, "responsive_reading_position_wide_setup_failed");
+                typeof(LyricsView).GetMethod("BeginBrowsing", Private)!.Invoke(view, null);
+                var list = LyricsList(view);
+                list.ScrollIntoView(list.Items[browseLine], ScrollIntoViewAlignment.Leading);
+            });
+
+            LyricsView.ReadingPosition? anchorPosition = null;
+            var startingWait = Stopwatch.StartNew();
+            while (anchorPosition == null && startingWait.ElapsedMilliseconds < 800)
+            {
+                await Task.Delay(22);
+                await OnUi(queue!, () =>
+                {
+                    var size = MainSize(); Arrange(Root(), size.Width, size.Height);
+                    if (ActiveLyrics().CaptureReadingPosition() is { BrowseUntil: > 0 } position && Math.Abs(position.Index - browseLine) <= 1)
+                        anchorPosition = position;
+                });
+            }
+            var expected = anchorPosition ?? throw new CheckFailure("responsive_reading_position_browse_row_not_realized");
+
+            const uint enterSizeMove = 0x0231, sizing = 0x0214, exitSizeMove = 0x0232;
+            var samples = new List<double>();
+            try
+            {
+                await OnUi(queue!, () =>
+                {
+                    Require(GetWindowRect(mainHwnd, out var current), "responsive_reading_position_window_bounds_missing");
+                    _ = SendMessage(mainHwnd, enterSizeMove, 0, 0);
+                    _ = SendSizing(mainHwnd, sizing, 8, ref current);
+                    Require(ActiveLyrics().InteractiveResize, "responsive_reading_position_resize_not_started");
+                    if (ActiveLyrics().CaptureReadingPosition() is { } liveAnchor && liveAnchor.Index == expected.Index)
+                        expected = liveAnchor;
+                });
+                foreach (int width in new[] { 598, 602, 599, 620 })
+                {
+                    await OnUi(queue!, () => WindowSizing.ResizeContent(main!, width, 800));
+                    bool aligned = false;
+                    double? measuredTop = null;
+                    var crossing = Stopwatch.StartNew();
+                    while (!aligned && crossing.ElapsedMilliseconds < 700)
+                    {
+                        await Task.Delay(20);
+                        await OnUi(queue!, () =>
+                        {
+                            var size = MainSize(); Arrange(Root(), size.Width, size.Height);
+                            var view = ActiveLyrics();
+                            if (Field(main!, "compact") is not bool compact || compact != (width < 600) || !view.PresentationLoaded
+                                || LyricsList(view).ContainerFromIndex(expected.Index) is not FrameworkElement { ActualHeight: > 0 } row) return;
+                            measuredTop = row.TransformToVisual(view).TransformPoint(new Point()).Y;
+                            aligned = Math.Abs(measuredTop.Value - expected.Top) <= 2;
+                            if (aligned)
+                                Require(view.CaptureReadingPosition() is { } carried && ReferenceEquals(carried.Document, expected.Document)
+                                    && carried.Index == expected.Index && carried.BrowseUntil == expected.BrowseUntil,
+                                    "responsive_reading_position_changed_document_or_browse_deadline");
+                        });
+                    }
+                    animationSamples.Add(new { stage = "responsive_reading_position", width, expected.Index, expected.Top, measuredTop });
+                    Require(aligned, "responsive_reading_position_row_drifted_on_layout_change");
+                    samples.Add(Math.Abs(measuredTop!.Value - expected.Top));
+                }
+            }
+            finally
+            {
+                await OnUi(queue!, () => { _ = SendMessage(mainHwnd, exitSizeMove, 0, 0); });
+            }
+            await OnUi(queue!, () => Pass("responsive_live_resize_transfers_browsed_lyric_row_and_deadline", () =>
+                Require(samples.Count == 4 && samples.Max() <= 2, "responsive_reading_position_did_not_survive_reverse_resize")));
+        }
+
+        async Task CheckUnavailableLyricRoutes()
+        {
+            const string rememberedPane = "expanded";
+            foreach (var (mode, lyrics) in new[] { ("automatic", ""), ("never", timed) })
+            {
+                await OnUi(queue!, () =>
+                {
+                    Accept(new ReceiverSnapshot { Phase = ReceiverPhase.Ready });
+                    model!.Preferences.Update(model.Preferences.Value with
+                    {
+                        LyricsDisplayMode = mode, CoverLyricsPane = rememberedPane, LyricsBackgroundMode = "acrylic"
+                    });
+                    Accept(source with { TrackId = "unavailable-lyric-routes-" + mode, Phase = ReceiverPhase.Paused, LyricsText = lyrics });
+                });
+                await WaitLyrics();
+
+                foreach (var (layout, width, height) in new[] { ("cover", 840, 600), ("cover", 360, 360), ("album", 400, 275) })
+                {
+                    await OnUi(queue!, () =>
+                    {
+                        model!.Preferences.Update(model.Preferences.Value with { NarrowPlayerLayout = layout });
+                        WindowSizing.ResizeContent(main!, width, height);
+                    });
+                    await Task.Delay(180);
+                    await OnUi(queue!, () => Pass($"unavailable_lyric_routes_{mode}_{layout}_{width}", () =>
+                    {
+                        var dimensions = MainSize(); Arrange(Root(), dimensions.Width, dimensions.Height);
+                        Require(!model!.LyricsLoading && model.Lyrics.HasLyrics == (lyrics.Length > 0), "unavailable_lyric_routes_fixture_did_not_settle");
+                        var pager = (CompactLyricsPager)Field(main!, "miniPager")!;
+                        Require(!LyricsVisible() && !Presented(Find<Grid>("ExpandedLyricsHost")) && !Presented(Find<Grid>("MiniLyricsHost"))
+                            && !pager.Active && !pager.Navigate(true) && !TryToggleCurrentLyrics(), "unavailable_lyrics_retained_a_visible_route");
+                        Require(Field(main!, "acrylic") is PlayerAcrylic { IsRequested: false }, "unavailable_lyrics_requested_acrylic");
+                        if (layout == "album")
+                            Require(Presented(Find<ScrollViewer>("MiniAlbumScroll")) && !Presented(Find<Button>("AlbumLyricSummary")),
+                                "unavailable_lyrics_replaced_album_playback_or_retained_summary");
+                        if (layout == "cover" && width < 600)
+                        {
+                            Require(GetWindowRect(mainHwnd, out var proposed), "unavailable_lyrics_window_bounds_missing");
+                            proposed.Bottom += (int)Math.Round(100 * GetDpiForWindow(mainHwnd) / 96d);
+                            _ = SendMessage(mainHwnd, 0x0231, 0, 0);
+                            try
+                            {
+                                _ = SendSizing(mainHwnd, 0x0214, 6, ref proposed);
+                                Require(Field(main!, "coverLyricsResizing") is false, "unavailable_lyrics_allowed_bottom_edge_preview");
+                            }
+                            finally { _ = SendMessage(mainHwnd, 0x0232, 0, 0); }
+                        }
+                        Require(model.Preferences.Value.CoverLyricsPane == rememberedPane
+                            && new UiPreferencesStore(store.Data).Value.CoverLyricsPane == rememberedPane, "unavailable_lyric_routes_changed_the_saved_cover_pane");
+                    }));
+                }
+            }
+
+            await OnUi(queue!, () =>
+            {
+                model!.Preferences.Update(model.Preferences.Value with
+                {
+                    NarrowPlayerLayout = "cover", LyricsDisplayMode = "automatic", LyricsBackgroundMode = "album"
+                });
+                WindowSizing.ResizeContent(main!, 360, 540);
+            });
+            await Task.Delay(220);
+            await OnUi(queue!, () => Pass("remembered_cover_pane_restored_when_lyrics_become_available", () =>
+            {
+                var size = MainSize(); Arrange(Root(), size.Width, size.Height);
+                Require(LyricsVisible() && Presented(Find<Grid>("MiniLyricsHost")) && Grid.GetRow(Find<Grid>("MiniLyricsHost")) == 2
+                    && model!.Preferences.Value.CoverLyricsPane == rememberedPane, "automatic_lyrics_did_not_restore_remembered_cover_pane");
+            }));
+        }
+
         try
         {
             Require(queue != null, "lyrics_dispatcher_unavailable");
@@ -512,7 +945,7 @@ internal static class LyricsPlayerCheck
                 originalInvalid = Directory.Exists(store.Data) ? Directory.GetFiles(store.Data, "ui-preferences.json.invalid-*").ToHashSet(StringComparer.OrdinalIgnoreCase) : [];
                 preferencesCaptured = true;
                 step = "create_fixture_controller";
-                model = new ReceiverController(queue!);
+                model = new ReceiverController(queue!, () => playbackTime);
                 step = "seed_fixture_preferences";
                 model.Preferences.Update(new UiPreferences { AlwaysShowControls = true, ShowProgress = true, LyricsDisplayMode = "automatic" });
                 step = "create_real_hidden_player";
@@ -540,14 +973,16 @@ internal static class LyricsPlayerCheck
             step = "settings_display_modes";
             string metadataTypography = "";
             await OnUi(queue!, () => metadataTypography = MetadataTypography());
-            await Mode("always"); await OnUi(queue!, () => Pass("always_shows_empty_state_without_changing_metadata_typography", () =>
+            await OnUi(queue!, () => Accept(source with { TrackId = "display-mode-fixture", LyricsText = timed }));
+            await WaitLyrics();
+            await OnUi(queue!, () => Pass("automatic_displays_received_lyrics_without_changing_metadata_typography", () =>
             {
-                Require(LyricsVisible() && !model!.Lyrics.HasLyrics, "always_mode_did_not_show_empty_state");
+                Require(LyricsVisible() && model!.Lyrics.HasLyrics, "automatic_mode_did_not_show_received_lyrics");
                 Require(MetadataTypography() == metadataTypography, "enabling_lyrics_changed_metadata_typography");
             }));
             await Mode("never"); await OnUi(queue!, () => Pass("never_hides_lyric_panel_without_changing_metadata_typography", () =>
             {
-                Require(!LyricsVisible(), "never_mode_kept_lyrics_panel");
+                Require(model!.Lyrics.HasLyrics && !LyricsVisible() && !TryToggleCurrentLyrics(), "never_mode_kept_a_lyrics_entry");
                 Require(MetadataTypography() == metadataTypography, "disabling_lyrics_changed_metadata_typography");
             }));
             await OnUi(queue!, () => { settings!.Close(); SetProperty(model!, nameof(ReceiverController.Initialized), false); settings = new SettingsWindow(model!); Track(settings); SetProperty(model!, nameof(ReceiverController.Initialized), true); });
@@ -573,6 +1008,71 @@ internal static class LyricsPlayerCheck
                 var seek = Find<ProgressSeekButton>("MiniProgressSeek");
                 Require(Seeking.AtFraction(seek.Snapshot!(), .5)?.ExpectedTrackId == source.TrackId, "player_seek_guard_lost_track_identity");
             }));
+            step = "lyrics_and_progress_tick_without_source_update";
+            await OnUi(queue!, () =>
+            {
+                main!.AnimateHiddenLayoutForCheck = true;
+                Accept(source with { TrackId = "lyrics-clock-fixture" });
+            });
+            await WaitLyrics();
+            await OnUi(queue!, () => playbackTime += TimeSpan.FromMilliseconds(2_350));
+            bool advanced = false;
+            for (int attempt = 0; attempt < 20 && !advanced; attempt++)
+            {
+                await Task.Delay(50);
+                await OnUi(queue!, () =>
+                {
+                    var miniLyrics = Field(main!, "miniLyrics")!;
+                    advanced = Field(miniLyrics, "activeIndex") is 2
+                        && Find<PlayerProgressBar>("MiniProgress").Value > 14
+                        && model!.State.PositionMs == 2_000;
+                });
+            }
+            await OnUi(queue!, () =>
+            {
+                Pass("lyrics_and_progress_follow_local_clock_between_reports", () => Require(advanced, "display_did_not_advance_without_native_snapshot"));
+                main!.AnimateHiddenLayoutForCheck = false;
+                Accept(source);
+            });
+            await WaitLyrics();
+            step = "current_track_lyrics_toggle";
+            await OnUi(queue!, () => WindowSizing.ResizeContent(main!, 840, 640));
+            await Task.Delay(220);
+            void ToggleLyrics() => Require(TryToggleCurrentLyrics(),
+                "current_track_lyrics_toggle_unavailable");
+            var nextSource = source with { TrackId = "lyrics-toggle-next-track" };
+            await OnUi(queue!, () => Pass("current_track_lyric_override_keeps_preferences_and_survives_caption_updates", () =>
+            {
+                var saved = File.ReadAllBytes(preferencesPath);
+                Require(Find<Button>("LyricsToggleButton").Visibility == Visibility.Visible && LyricsVisible(), "lyrics_toggle_fixture_not_ready");
+                ToggleLyrics();
+                Require(!LyricsVisible(), "lyrics_toggle_did_not_hide_current_track");
+                Accept(source with { Title = "A new caption for the same track" });
+                Require(!LyricsVisible() && File.ReadAllBytes(preferencesPath).AsSpan().SequenceEqual(saved), "lyrics_toggle_changed_global_mode_or_was_reset_by_caption");
+                Accept(nextSource);
+            }));
+            await WaitLyrics();
+            await OnUi(queue!, () => Pass("current_track_lyric_override_resets_on_track_mode_change_and_disconnect", () =>
+            {
+                Require(LyricsVisible(), "lyrics_override_leaked_into_next_track");
+                ToggleLyrics();
+                Require(!LyricsVisible(), "lyrics_toggle_did_not_hide_next_track");
+                model!.Preferences.Update(model.Preferences.Value with { LyricsDisplayMode = "never" });
+                Require(!LyricsVisible() && !TryToggleCurrentLyrics(), "never_mode_allowed_a_temporary_lyrics_override");
+                model.Preferences.Update(model.Preferences.Value with { LyricsDisplayMode = "automatic" });
+                Require(LyricsVisible(), "changing_global_mode_kept_the_old_lyrics_override");
+                ToggleLyrics();
+                Accept(new ReceiverSnapshot { Phase = ReceiverPhase.Ready });
+                Require(!LyricsVisible() && Find<Button>("MiniLyricsToggleButton").Visibility == Visibility.Collapsed, "lyrics_shortcut_retained_when_disconnected");
+                Accept(nextSource);
+            }));
+            await WaitLyrics();
+            await OnUi(queue!, () =>
+            {
+                Require(LyricsVisible(), "lyrics_override_survived_disconnect_and_reconnect");
+                Accept(source);
+            });
+            await WaitLyrics();
             await Task.Delay(400);
             step = "real_player_layouts";
             var playerSizes = new List<(int Width, int Height)> { (320, 456), (420, 640), (840, 600), (840, 340), (840, 760) };
@@ -741,7 +1241,7 @@ internal static class LyricsPlayerCheck
                 cases.Add("never_lyrics_mode_does_not_enable_lyric_acrylic");
                 model.Preferences.Update(model.Preferences.Value with { LyricsBackgroundMode = "album" });
                 main!.AnimateHiddenLayoutForCheck = true; mainMotionEnabled = Backdrop.AnimationsEnabled;
-                model!.Preferences.Update(model.Preferences.Value with { LyricsDisplayMode = "always" });
+                model!.Preferences.Update(model.Preferences.Value with { LyricsDisplayMode = "automatic" });
                 if (mainMotionEnabled)
                     Require(Field(main, "lyricsLayoutTransitioning") is true && !Find<ProgressSeekButton>("MiniProgressSeek").IsEnabled
                         && !Find<Grid>("MiniControlsTransitionLayer").IsHitTestVisible, "main_transition_did_not_immediately_suspend_seek");
@@ -762,16 +1262,16 @@ internal static class LyricsPlayerCheck
                 RequireMainSettled(false, completedNormally: true);
                 animationSamples.Add(new { stage = "main_motion_scope", system_animations_enabled = mainMotionEnabled, production_state_machine_exercised = true, native_height_intermediate_frames = expansionHeights.Count(height => height > 422 && height < 691), visible_presentation_verified = false });
             }));
-            await OnUi(queue!, () => model!.Preferences.Update(model.Preferences.Value with { LyricsDisplayMode = "always" }));
+            await OnUi(queue!, () => model!.Preferences.Update(model.Preferences.Value with { LyricsDisplayMode = "automatic" }));
             await Task.Delay(45);
             await OnUi(queue!, () => { model!.Preferences.Update(model.Preferences.Value with { LyricsDisplayMode = "never" }); MainTransitionFrame("reverse_to_never_at_45ms"); });
             await Task.Delay(70);
-            await OnUi(queue!, () => { model!.Preferences.Update(model.Preferences.Value with { LyricsDisplayMode = "always" }); MainTransitionFrame("reverse_to_always_after_70ms"); });
+            await OnUi(queue!, () => { model!.Preferences.Update(model.Preferences.Value with { LyricsDisplayMode = "automatic" }); MainTransitionFrame("reverse_to_automatic_after_70ms"); });
             await TraceMainTransition("rapid_reverse_settling", 700);
             await OnUi(queue!, () => Pass("actual_hidden_main_rapid_reversal_keeps_latest_lyrics_request", () =>
             {
                 RequireMainSettled(true, completedNormally: true);
-                Require(model!.Preferences.Value.LyricsDisplayMode == "always", "main_rapid_reverse_lost_latest_mode");
+                Require(model!.Preferences.Value.LyricsDisplayMode == "automatic", "main_rapid_reverse_lost_latest_mode");
             }));
             await OnUi(queue!, () => model!.Preferences.Update(model.Preferences.Value with { LyricsDisplayMode = "never" }));
             await Task.Delay(70);
@@ -896,6 +1396,8 @@ internal static class LyricsPlayerCheck
                     .Select(index => $"[00:{index:00}.000]A repeating synthetic line changes its height as the narrow lyric column wraps its words {index}")));
                 const int active = 7;
                 double anchorTop = 0;
+                double maximumLiveDrift = 0;
+                int liveSamples = 0;
                 LyricsRowItem? anchorItem = null;
                 ListView FollowList() => Descendants(component!).OfType<ListView>().Single(view => view.Name == "LyricsLines");
                 FrameworkElement FollowContainer(int index)
@@ -903,6 +1405,23 @@ internal static class LyricsPlayerCheck
                     return FollowList().ContainerFromIndex(index) as FrameworkElement ?? throw new CheckFailure("native_reading_anchor_not_realized");
                 }
                 double FollowTop(int index) => FollowContainer(index).TransformToVisual(component).TransformPoint(new Point()).Y;
+                void CaptureReadingRow(string phase)
+                {
+                    var current = FollowList().ContainerFromIndex(active) as FrameworkElement;
+                    double? top = current is { ActualHeight: > 0 }
+                        ? current.TransformToVisual(component).TransformPoint(new Point()).Y
+                        : null;
+                    if (top is { } placed)
+                    {
+                        maximumLiveDrift = Math.Max(maximumLiveDrift, Math.Abs(placed - anchorTop));
+                        liveSamples++;
+                    }
+                    animationSamples.Add(new
+                    {
+                        stage = "reading_anchor_live_" + phase,
+                        width = component!.ActualWidth, before = anchorTop, top
+                    });
+                }
                 void SizeComponent(double width)
                 {
                     var content = (Grid)componentWindow!.Content;
@@ -939,8 +1458,19 @@ internal static class LyricsPlayerCheck
                     anchorTop = FollowTop(active);
                     anchorItem = ((LyricsRowItem[])Field(component!, "items")!)[active];
                     component!.BeginViewportResize();
-                    SizeComponent(280);
+                    SizeComponent(599);
+                    CaptureReadingRow("599_immediate");
                 });
+                foreach (double width in new[] { 601d, 599d, 280d, 420d, 280d })
+                {
+                    await Task.Delay(16);
+                    await OnUi(queue!, () =>
+                    {
+                        CaptureReadingRow("before_" + width);
+                        SizeComponent(width);
+                        CaptureReadingRow("after_" + width);
+                    });
+                }
                 await Task.Delay(120);
                 await OnUi(queue!, () =>
                 {
@@ -954,23 +1484,121 @@ internal static class LyricsPlayerCheck
                 await OnUi(queue!, () => Pass("native_reading_anchor_pins_same_row_during_and_after_width_reflow", () =>
                 {
                     double settled = FollowTop(active);
-                    animationSamples.Add(new { stage = "reading_anchor_wide_released", before = anchorTop, settled });
+                    animationSamples.Add(new { stage = "reading_anchor_wide_released", before = anchorTop, settled, maximumLiveDrift, liveSamples });
+                    Require(liveSamples == 11 && maximumLiveDrift <= 2, "reading_anchor_jumped_in_live_layout_turn");
                     Require(Math.Abs(settled - anchorTop) <= 2 && ReferenceEquals(anchorItem, ((LyricsRowItem[])Field(component!, "items")!)[active]),
                         "reading_anchor_jumped_on_release_or_replaced_items");
-                    component!.Update(followFixture, (active + 1) * 1_000, true);
                 }));
-                await Task.Delay(120);
-                await OnUi(queue!, () => Pass("native_adjacent_follow_motion_respects_preferences_and_cancellation", () =>
+
+                step = "compositor_lyric_follow";
+                var motionFixture = LyricsDocument.Parse(string.Join('\n', Enumerable.Range(0, 18)
+                    .Select(index => $"[00:{index:00}.000]Fixture row {index}")));
+                var motionPreferences = new UiPreferences { LyricsStaggerEnabled = true, LyricsFollowDurationMilliseconds = 640, LyricsStaggerMilliseconds = 320 };
+                const int motionStart = 2;
+                ScrollViewer FollowScroller() => (ScrollViewer)Field(component!, "scroller")!;
+                Dictionary<LyricsRowPresenter, Visual> FollowRows() => (Dictionary<LyricsRowPresenter, Visual>)Field(component!, "followRows")!;
+                double? ExpectedFollowOffset(int index)
                 {
-                    if (component!.MotionEnabled)
+                    if (Field(component!, "scroller") is not ScrollViewer scroll
+                        || FollowList().ContainerFromIndex(index) is not FrameworkElement { ActualHeight: > 0 } rowContainer)
+                        return null;
+                    return LyricsViewport.FollowOffset(scroll.VerticalOffset, FollowTop(index), rowContainer.ActualHeight, component!.ViewportHeight, scroll.ScrollableHeight);
+                }
+                async Task WaitForFollow(Func<bool> ready, string failure, Action? report = null)
+                {
+                    var elapsed = Stopwatch.StartNew();
+                    while (elapsed.ElapsedMilliseconds < 2_500)
                     {
-                        Require(Field(component, "followMotion") is LyricsFollowMotion, "adjacent_follow_did_not_start");
-                        component.CancelFollowAnimation();
+                        bool found = false;
+                        await OnUi(queue!, () => found = ready());
+                        if (found) return;
+                        await Task.Delay(20);
                     }
-                    Require(Field(component, "followMotion") == null
-                        && Descendants(component).OfType<LyricsRowPresenter>().All(presenter => presenter.Translation.Y == 0),
-                        "cancelled_follow_left_row_translations");
+                    if (report != null) await OnUi(queue!, report);
+                    throw new CheckFailure(failure);
+                }
+                await OnUi(queue!, () =>
+                {
+                    var content = (Grid)componentWindow!.Content;
+                    component!.Dispose();
+                    content.Children.Remove(component);
+                    component = new LyricsView();
+                    component.SeekRequested += requested.Add;
+                    component.Update(motionFixture, motionStart * 1_000, true, preferences: motionPreferences);
+                    content.Children.Add(component);
+                    Arrange(content, 420, 340);
+                });
+                await WaitForFollow(() =>
+                {
+                    if (Field(component!, "scroller") is not ScrollViewer scroll) return false;
+                    if (ExpectedFollowOffset(motionStart) is not { } target)
+                        FollowList().ScrollIntoView(FollowList().Items[motionStart], ScrollIntoViewAlignment.Leading);
+                    else if (Math.Abs(scroll.VerticalOffset - target) > 2)
+                        scroll.ChangeView(null, target, null, disableAnimation: true);
+                    else if (ExpectedFollowOffset(motionStart + 1) != null)
+                        return true;
+                    Arrange((Grid)componentWindow!.Content, 420, 340);
+                    return false;
+                }, "adjacent_follow_fixture_not_aligned", () => animationSamples.Add(new
+                {
+                    stage = "compositor_follow_alignment_failed",
+                    actual = (Field(component!, "scroller") as ScrollViewer)?.VerticalOffset,
+                    start_target = ExpectedFollowOffset(motionStart), next_target = ExpectedFollowOffset(motionStart + 1),
+                    component!.ViewportHeight, component.PresentationLoaded,
+                    realized_rows = Descendants(component).OfType<LyricsRowPresenter>().Count()
                 }));
+
+                foreach (bool interrupt in new[] { false, true })
+                {
+                    int index = motionStart + (interrupt ? 2 : 1);
+                    double start = 0, target = 0, top = 0, rowHeight = 0;
+                    bool motionEnabled = false;
+                    Visual[] animatedRows = [];
+                    void Sample(string phase) => animationSamples.Add(new
+                    {
+                        stage = "compositor_follow_" + phase,
+                        index, start, target, delta = target - start, top, rowHeight,
+                        viewport = component!.ViewportHeight, actual = FollowScroller().VerticalOffset,
+                        motionEnabled, component.PresentationLoaded, component.InteractiveResize,
+                        eligible = typeof(LyricsView).GetProperty("CanAnimateFollow", Private)?.GetValue(component) is true,
+                        follow_active = Field(component, "followMotion") != null,
+                        animated_rows = FollowRows().Count, realized_rows = Descendants(component).OfType<LyricsRowPresenter>().Count(),
+                        compositor_failure = component.FollowCompositorFailure
+                    });
+                    await OnUi(queue!, () =>
+                    {
+                        start = FollowScroller().VerticalOffset;
+                        target = ExpectedFollowOffset(index) ?? throw new CheckFailure("adjacent_follow_target_not_realized");
+                        top = FollowTop(index);
+                        rowHeight = FollowContainer(index).ActualHeight;
+                        motionEnabled = component!.MotionEnabled;
+                        Sample("before_advance");
+                        Require(target - start > .5 && target - start <= component.ViewportHeight * .5, "adjacent_follow_fixture_delta_outside_cache");
+                        component.Update(motionFixture, (ulong)index * 1_000, true, preferences: motionPreferences);
+                    });
+                    await WaitForFollow(() =>
+                    {
+                        if (Math.Abs(FollowScroller().VerticalOffset - target) > 1) return false;
+                        if (!motionEnabled) return true;
+                        if (Field(component!, "followMotion") is not LyricsFollowMotion motion || FollowRows().Count == 0) return false;
+                        Require(motion.TotalDuration == 960 && Math.Abs(motion.TargetOffset - target) <= 1
+                            && FollowRows().Keys.Any(row => row.Item is { } item && motion.RowDelay(item.Index) > 0),
+                            "compositor_follow_ignored_timing_preferences");
+                        animatedRows = FollowRows().Values.ToArray();
+                        Sample("running");
+                        if (interrupt) component!.CancelFollowAnimation();
+                        return true;
+                    }, "adjacent_follow_did_not_start_or_move_native_offset", () => Sample("start_failed"));
+                    await WaitForFollow(() => Field(component!, "followMotion") == null, "compositor_follow_did_not_settle", () => Sample("settle_failed"));
+                    await OnUi(queue!, () => Pass(interrupt ? "native_adjacent_follow_cancels_and_resets_composition" : "native_adjacent_follow_composes_and_settles_at_target", () =>
+                    {
+                        Sample(interrupt ? "cancelled" : "settled");
+                        Require(FollowRows().Count == 0 && ((DispatcherQueueTimer)Field(component!, "followMotionTimer")!).IsRunning == false
+                            && animatedRows.All(visual => visual.Properties.TryGetVector3("Translation", out var offset) == CompositionGetValueStatus.Succeeded
+                                && offset == System.Numerics.Vector3.Zero), "stopped_follow_left_composition_translations");
+                        Require(Math.Abs(FollowScroller().VerticalOffset - target) <= 1, "stopped_follow_lost_native_target");
+                    }));
+                }
             }
             step = "coalesced_gpu_wrap_and_rapid_reverse";
             LyricsRowPresenter? wrapRow = null; long transitionsBefore = 0; bool canCheckWrap = false, observedWrap = false;
@@ -1049,6 +1677,7 @@ internal static class LyricsPlayerCheck
                 await OnUi(queue!, () =>
                 {
                     Require(shapedRow!.UsesCompositionSurface, "shaped_reflow_fixture_did_not_realize_glyphs");
+                    component!.SetInteractiveResize(true);
                     shapedRow.Width = 220; Arrange((Grid)componentWindow!.Content, 400, 340);
                 });
                 bool observedClusters = false;
@@ -1059,10 +1688,11 @@ internal static class LyricsPlayerCheck
                     {
                         observedClusters = shapedRow!.GlyphReflowTransitionsStarted > 0 && shapedRow.GlyphReflowClusterCount > 1;
                         if (!observedClusters) return;
-                        Require(shapedRow.CachedPlaneCount == 2 && shapedRow.WrapTransitionDurationMs is >= 190 and <= 480,
+                        Require(component!.InteractiveResize && shapedRow.GlyphReflowClusterCount <= LyricsGlyphReflow.MaximumLiveClusters
+                            && shapedRow.CachedPlaneCount == 2 && shapedRow.WrapTransitionDurationMs is >= 190 and <= 480,
                             "shaped_reflow_exceeded_plane_or_duration_budget");
                         animationSamples.Add(new { stage = "directwrite_cluster_reflow", shapedRow.GlyphReflowClusterCount,
-                            shapedRow.CachedPlaneCount, shapedRow.WrapTransitionDurationMs });
+                            shapedRow.CachedPlaneCount, shapedRow.WrapTransitionDurationMs, live_resize = true });
                         var content = (Grid)componentWindow!.Content;
                         shapedRow.Width = 260; Arrange(content, 400, 340);
                         shapedRow.Width = 400; Arrange(content, 400, 340);
@@ -1076,6 +1706,14 @@ internal static class LyricsPlayerCheck
                     viewport_height = Field(shapedRow, "viewportHeight")
                 }));
                 Require(observedClusters, "directwrite_cluster_reflow_did_not_engage");
+                bool observedReverse = false;
+                for (int attempt = 0; attempt < 30 && !observedReverse; attempt++)
+                {
+                    await Task.Delay(18);
+                    await OnUi(queue!, () => observedReverse = shapedRow!.GlyphReflowTransitionsStarted >= 2);
+                }
+                Require(observedReverse, "directwrite_cluster_reflow_did_not_continue_after_live_reversal");
+                await OnUi(queue!, () => component!.SetInteractiveResize(false));
                 await Task.Delay(720);
                 await OnUi(queue!, () => Pass(step, () =>
                 {
@@ -1137,26 +1775,98 @@ internal static class LyricsPlayerCheck
             {
                 const long start = 10_000_000;
                 long At(double milliseconds) => start + (long)(milliseconds * Stopwatch.Frequency / 1_000);
-                var forward = new LyricsFollowMotion(start, 50, 120, 420, 140, null);
+                const double viewport = 320;
+                var forward = new LyricsFollowMotion(start, 50, 120, 420, 140);
                 Require(LyricsViewport.AnchorOffset(140, 210, 90, 1_000) == 260
                     && LyricsViewport.AnchorOffset(10, 5, 30, 500) == 0
                     && LyricsViewport.AnchorOffset(490, 100, 20, 500) == 500, "reading_anchor_offset_outside_scroll_extent");
                 Require(forward.ScrollOffset(start) == 50 && forward.ScrollOffset(At(421)) == 120
                     && !forward.IsComplete(At(559)) && forward.IsComplete(At(561)), "follow_scroll_does_not_settle_within_configured_timing");
-                Require(forward.RowOffset(At(250), 0) == 0 && forward.RowOffset(At(250), 32) > 0
-                    && forward.RowOffset(At(561), 32) == 0, "follow_lag_does_not_respect_row_rank");
                 long reverseAt = At(250);
-                var reverse = new LyricsFollowMotion(reverseAt, forward.ScrollOffset(reverseAt), 50, 420, 1_000, forward);
+                float bottom = forward.RowOffset(reverseAt, 32, viewport, viewport);
+                Require(forward.RowOffset(reverseAt, 0, 0, viewport) == 0 && bottom > 0
+                    && forward.RowOffset(At(561), 32, viewport, viewport) == 0, "follow_lag_does_not_respect_row_rank");
+                Require(forward.RowOffset(reverseAt, 32, 0, viewport) == bottom
+                    && forward.RowOffset(reverseAt, 0, viewport, viewport) == 0, "follow_lag_changed_rank_as_rows_scrolled");
+                var reverse = new LyricsFollowMotion(reverseAt, forward.ScrollOffset(reverseAt), 50, 420, 1_000);
                 for (int rank = 0; rank <= 32; rank++)
                 {
-                    Require(Math.Abs(reverse.RowOffset(reverseAt, rank) - forward.RowOffset(reverseAt, rank)) < .001,
+                    double before = rank * 10, after = viewport - before;
+                    float shown = forward.RowOffset(reverseAt, rank, before, viewport);
+                    reverse.CaptureRank(rank, after, viewport, shown);
+                    Require(reverse.RowOffset(reverseAt, rank, before, viewport) == shown,
                         "follow_lag_is_discontinuous_at_reverse");
                     for (int t = 250; t <= 1_700; t += 25)
-                        Require(Math.Abs(reverse.RowOffset(At(t), rank)) <= 36.001, "follow_lag_exceeded_bound");
+                        Require(Math.Abs(reverse.RowOffset(At(t), rank, after, viewport)) <= 36.001, "follow_lag_exceeded_bound");
                 }
-                Require(reverse.IsComplete(At(1_671)) && reverse.RowOffset(At(1_671), 32) == 0,
+                Require(reverse.IsComplete(At(1_671)) && reverse.RowOffset(At(1_671), 32, 0, viewport) == 0,
                     "follow_lag_did_not_finish");
+                for (int index = 33; index < LyricsFollowMotion.MaximumTrackedRows; index++)
+                    forward.CaptureRank(index, viewport, viewport, 0);
+                Require(forward.RowOffset(reverseAt, LyricsFollowMotion.MaximumTrackedRows, viewport, viewport) == 0
+                    && forward.RowOffset(reverseAt, 32, 0, viewport) == bottom, "follow_lag_did_not_bound_its_virtualized_rows");
             }));
+            step = "native_resize_typography";
+            await CheckNativeResizeTypography();
+            step = "responsive_reading_position";
+            await CheckResponsiveReadingPosition();
+            step = "unavailable_lyric_routes";
+            await CheckUnavailableLyricRoutes();
+            step = "native_cover_bottom_paging";
+            await OnUi(queue!, () =>
+            {
+                model!.Preferences.Update(model.Preferences.Value with { NarrowPlayerLayout = "cover", CoverLyricsPane = "collapsed", LyricsDisplayMode = "automatic" });
+                Accept(source with { Phase = ReceiverPhase.Paused });
+                WindowSizing.ResizeContent(main!, 360, 360);
+            });
+            await WaitLyrics();
+            await Task.Delay(180);
+            await OnUi(queue!, () => Pass("collapsed_cover_can_page_when_automatic_lyrics_are_available", () =>
+            {
+                var pager = (CompactLyricsPager)Field(main!, "miniPager")!;
+                Require(pager.Active && pager.Navigate(true), "collapsed_cover_lyrics_page_unreachable");
+                Require(model!.Preferences.Value is { LyricsDisplayMode: "automatic", CoverLyricsPane: "collapsed" }
+                    && Grid.GetRow(Find<Grid>("MiniLyricsHost")) == 0, "cover_paging_changed_lyric_visibility_preference");
+                Require(pager.Navigate(false), "cover_bottom_preview_requires_the_playback_page");
+            }));
+            async Task DragCoverPane(int height, bool expanded)
+            {
+                await OnUi(queue!, () =>
+                {
+                    var size = MainSize();
+                    double scale = GetDpiForWindow(mainHwnd) / 96d;
+                    Require(Math.Abs(size.Width - 360) <= 2 && GetWindowRect(mainHwnd, out _), "native_cover_fixture_not_square_width");
+                    _ = GetWindowRect(mainHwnd, out var bounds);
+                    bounds.Bottom += (int)Math.Round((height - size.Height) * scale);
+                    _ = SendMessage(mainHwnd, 0x0231, 0, 0);
+                    _ = SendSizing(mainHwnd, 0x0214, 6, ref bounds);
+                    WindowSizing.ResizeContent(main!, size.Width, height);
+                });
+                try
+                {
+                    await Task.Delay(130);
+                    await OnUi(queue!, () =>
+                    {
+                        Require(Field(main!, "coverLyricsResizing") is true && Field(main!, "miniPager") is CompactLyricsPager { Active: false }
+                            && Grid.GetRow(Find<Grid>("MiniLyricsHost")) == 2 && Find<Grid>("MiniLyricsHost").Visibility == Visibility.Visible,
+                            "native_cover_drag_enabled_paging_or_lost_preview");
+                    });
+                }
+                finally { await OnUi(queue!, () => { _ = SendMessage(mainHwnd, 0x0232, 0, 0); }); }
+                await Task.Delay(180);
+                await OnUi(queue!, () => Pass(expanded ? "native_bottom_expands_and_persists_cover_pane" : "native_bottom_collapses_then_restores_horizontal_paging", () =>
+                {
+                    var size = MainSize();
+                    var pager = (CompactLyricsPager)Field(main!, "miniPager")!;
+                    string pane = expanded ? "expanded" : "collapsed";
+                    Require(!pager.ShowingLyrics && pager.Active != expanded && Math.Abs(size.Height - (expanded ? 496 : 360)) <= 2,
+                        "native_cover_settle_height_or_paging_wrong");
+                    Require(model!.Preferences.Value.LyricsDisplayMode == "automatic" && new UiPreferencesStore(store.Data).Value.CoverLyricsPane == pane,
+                        "native_cover_gesture_lost_pane_or_changed_global_lyrics_mode");
+                }));
+            }
+            await DragCoverPane(440, expanded: true);
+            await DragCoverPane(388, expanded: false);
             step = "fullscreen_policy_without_presenter_attachment";
             await OnUi(queue!, () => Pass(step, () =>
             {
