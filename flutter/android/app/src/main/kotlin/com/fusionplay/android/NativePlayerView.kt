@@ -1,11 +1,8 @@
 package com.fusionplay.android
 
 import android.animation.ValueAnimator
-import android.app.UiModeManager
 import android.content.Context
-import android.content.pm.PackageManager
 import android.content.res.ColorStateList
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
@@ -83,9 +80,7 @@ internal class NativePlayerView(
     private var remoteLyricsBrowsing = false
     private var lyricBackAvailable = false
     var onLyricBackAvailabilityChanged: ((Boolean) -> Unit)? = null
-    private val television = context.getSystemService(UiModeManager::class.java)
-        ?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
-        context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    private val television = context.isTelevisionDevice()
     private val accessibility = context.getSystemService(AccessibilityManager::class.java)
 
     private val ambientImage = artworkImage().apply { alpha = 0.49f }

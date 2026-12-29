@@ -147,7 +147,12 @@ internal class NativeSettingsView(
         onAction(NativeSettingsAction.NativeCast(it))
     }
     private val castNote = note(size = 14, color = colors.secondary)
-    private val castGroup = section(R.string.native_settings_native_cast, castSwitch, castNote)
+    private val castRestore = colors.action(R.string.native_settings_cast_restore) {
+        onAction(NativeSettingsAction.NativeCast(false))
+    }
+    private val castGroup = section(R.string.native_settings_native_cast, castSwitch, castRestore, castNote).apply {
+        visibility = GONE
+    }
 
     private val startup = toggle(R.string.native_settings_startup) {
         onAction(NativeSettingsAction.Startup(it))
@@ -353,8 +358,14 @@ internal class NativeSettingsView(
             identity.setValue(currentSettings.miPlayDeviceIdentity.displayName)
             identity.isEnabled = canEditReceiver
             castGroup.visibility = if (cast.supported) VISIBLE else GONE
-            castSwitch.bind(cast.paused, canEditReceiver && !cast.busy)
-            castNote.bindNote(if (cast.busy) context.getString(R.string.native_settings_working) else cast.message)
+            castSwitch.bind(cast.paused, cast.supported && !cast.busy && (canEditReceiver || cast.paused))
+            castRestore.isEnabled = cast.supported && !cast.busy
+            castNote.bindNote(when {
+                !cast.supported -> ""
+                cast.busy -> context.getString(R.string.native_settings_working)
+                cast.error != null -> context.getString(R.string.native_cast_failed, cast.error)
+                else -> context.getString(cast.message)
+            })
 
             startup.bind(currentSettings.startupEnabled, canEditReceiver)
             autoWake.bind(currentSettings.autoWakeEnabled, canEditReceiver)

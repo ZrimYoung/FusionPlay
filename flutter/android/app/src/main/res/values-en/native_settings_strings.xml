@@ -28,6 +28,16 @@
     <string name="native_settings_zero">Reset</string>
     <string name="native_settings_native_cast">Built-in casting</string>
     <string name="native_settings_cast_pause">Pause built-in casting</string>
+    <string name="native_settings_cast_restore">Restore built-in casting</string>
+    <string name="native_cast_grant">If your phone connects to the TV’s built-in receiver, grant access once via ADB or start Shizuku before pausing it.</string>
+    <string name="native_cast_authorized">ADB access granted. Pause only to avoid casting conflicts. Leaving the app restores built-in casting.</string>
+    <string name="native_cast_ready">Shizuku access granted. Leaving the app restores built-in casting.</string>
+    <string name="native_cast_shizuku">Allow Shizuku access, then try again.</string>
+    <string name="native_cast_paused">Built-in casting is paused. Turn off the switch or leave the app to restore it.</string>
+    <string name="native_cast_restored">Pause ended. Previous casting settings retained.</string>
+    <string name="native_cast_disconnected">Control service disconnected. Check permissions and select Restore built-in casting.</string>
+    <string name="native_cast_restore_grant">Restoration is pending. Grant access again via ADB and select Restore built-in casting.</string>
+    <string name="native_cast_failed">Operation incomplete. %1$s</string>
     <string name="native_settings_device_behavior">Device behavior</string>
     <string name="native_settings_startup">Start at boot</string>
     <string name="native_settings_auto_wake">Wake on incoming playback</string>

@@ -3,7 +3,6 @@ package com.fusionplay.android
 import android.Manifest
 import android.app.Activity
 import android.app.Dialog
-import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -46,10 +45,7 @@ class MainActivity : Activity() {
     private var restoreSettingsPage: NativeSettingsPage? = null
     private var observing = false
     private val runtime get() = (application as FusionPlayApplication).runtime
-    private val isTelevision by lazy(LazyThreadSafetyMode.NONE) {
-        getSystemService(UiModeManager::class.java)?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
-            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
-    }
+    private val isTelevision by lazy(LazyThreadSafetyMode.NONE) { isTelevisionDevice() }
     private lateinit var player: NativePlayerView
     private var lyricBackCallback: OnBackInvokedCallback? = null
     private lateinit var preferenceStore: NativePlayerPreferenceStore

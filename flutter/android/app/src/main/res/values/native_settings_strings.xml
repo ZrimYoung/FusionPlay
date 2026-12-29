@@ -28,6 +28,16 @@
     <string name="native_settings_zero">归零</string>
     <string name="native_settings_native_cast">原生投屏</string>
     <string name="native_settings_cast_pause">暂停原生投屏</string>
+    <string name="native_settings_cast_restore">恢复原生投屏</string>
+    <string name="native_cast_grant">若手机误连电视自带的投屏服务，可用电脑一次授权或启动 Shizuku，再开启暂停。</string>
+    <string name="native_cast_authorized">已获电脑授权。只在需要避免投屏冲突时开启，离开应用后自动恢复。</string>
+    <string name="native_cast_ready">Shizuku 已授权。离开应用后自动恢复原生投屏。</string>
+    <string name="native_cast_shizuku">请允许 Shizuku 授权，再次操作开关。</string>
+    <string name="native_cast_paused">原生投屏已暂停。关闭开关或离开应用后自动恢复。</string>
+    <string name="native_cast_restored">已结束本次暂停，原有投屏设置已保留。</string>
+    <string name="native_cast_disconnected">控制服务连接中断，请核对权限后点击“恢复原生投屏”。</string>
+    <string name="native_cast_restore_grant">上次暂停尚未恢复，请重新通过电脑授权后点击“恢复原生投屏”。</string>
+    <string name="native_cast_failed">操作未完成。%1$s</string>
     <string name="native_settings_device_behavior">设备行为</string>
     <string name="native_settings_startup">开机自启</string>
     <string name="native_settings_auto_wake">自动唤起</string>
